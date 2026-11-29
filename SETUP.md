@@ -169,7 +169,8 @@ request from your GitHub account (via a fork, which it creates).
 2. Write `leak_patterns.txt` in the data dir: one case-insensitive regex per line for everything that must
    never be published (your name and handles, friends' names, your school or employer, project names). The
    leak check already catches tokens, keys, emails, Discord ids, IPs, home paths and everything in
-   `config.json`.
+   `config.json`. A hit doesn't stop the batch: flagged lines that aren't essential get rewritten, changes
+   that need them are dropped, and the rest still goes out.
 3. `python3 contribute.py init`, then `python3 contribute.py run --force --dry-run` once and look at the
    commit it leaves in `contrib/repo` (in the data dir); `contribute.py send` publishes it, `discard` drops it.
    Set `"contrib_review": true` to always get that look first (the bot DMs you when a batch is ready).

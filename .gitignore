@@ -28,3 +28,6 @@ venv/
 
 # macOS
 .DS_Store
+
+# your own additions (never part of upstream; see docs/OVERLAY.md)
+local/

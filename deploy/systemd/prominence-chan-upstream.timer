@@ -1,0 +1,11 @@
+# systemctl --user enable --now prominence-chan-upstream.timer
+[Unit]
+Description=prominence-chan upstream.py check every 1h30min
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h30min
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

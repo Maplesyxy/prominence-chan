@@ -1,0 +1,12 @@
+# Oneshot run of upstream.py check (started by prominence-chan-upstream.timer). Fill in __DIR__ and __PYTHON__.
+[Unit]
+Description=prominence-chan upstream.py check
+
+[Service]
+Type=oneshot
+WorkingDirectory=__DIR__
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/nice __PYTHON__ __DIR__/upstream.py check
+SuccessExitStatus=10
+StandardOutput=append:__DIR__/upstream.log
+StandardError=append:__DIR__/upstream.log

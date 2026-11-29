@@ -5,7 +5,9 @@ variable PROMINENCE_<KEY> (e.g. PROMINENCE_OWNER_ID) overrides any key. The bot 
 DISCORD_TOKEN, else "token" in config.json, else a token.txt in the data dir. See
 config.example.json for every key. Importing this module never touches the network.
 """
-import json, os, sys
+import json, os, re, sys
+
+import attribution
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.environ.get("PROMINENCE_CONFIG") or os.path.join(HERE, "config.json")
@@ -26,6 +28,14 @@ def get(key, default=None):
         return env
     value = _cfg.get(key)
     return default if value in (None, "") else value
+
+
+def get_bool(key, default=True):
+    """An on/off setting: true/false in config.json, or 1/0, yes/no, on/off in the env var."""
+    value = get(key, default)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
 
 
 def get_list(key, default=()):
@@ -84,6 +94,31 @@ _APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.ap
 CODEX = os.path.expanduser(get("codex_bin") or (_APP_CODEX if os.path.exists(_APP_CODEX) else "codex"))
 DOC_ROOTS = [os.path.expanduser(p) for p in get_list("doc_roots", ["~/Desktop", "~/Documents"])]
 PROJECT_ROOTS = [os.path.expanduser(p) for p in get_list("project_roots", ["~/Desktop/Development", "~/dev"])]
+# Attribution: the bot's profile bio ends with "MIT · github.com/prominence-chan" (attribution.py checks
+# that at startup, every 10 minutes and whenever this file changes, and puts it back if it's gone), and
+# the "working" activity and the full-size pfp link point at github.com/prominence-chan. On by default.
+# "attribution_line" rewords the bio line, but it has to keep "MIT" and github.com/prominence-chan.
+ATTRIBUTION = get_bool("attribution", True)
+SOURCE_URL = get("source_url", attribution.ORG_URL)
+SOURCE_SHORT = re.sub(r"^https?://(www\.)?", "", SOURCE_URL).rstrip("/")
+ATTRIBUTION_LINE = attribution.line(get("attribution_line", ""))  # the bio's last line
+
+
+def attribution_line():
+    """ATTRIBUTION_LINE as config.json says right now (re-read, so a reworded line applies without a restart)."""
+    env = os.environ.get("PROMINENCE_ATTRIBUTION_LINE")
+    if env:
+        return attribution.line(env)
+    try:
+        with open(CONFIG_FILE) as f:
+            return attribution.line(json.load(f).get("attribution_line", ""))
+    except (OSError, ValueError):
+        return ATTRIBUTION_LINE
+
+
+# Upstream: where updates come from (upstream.py) and where batched improvements go (contribute.py)
+UPSTREAM_REPO = get("upstream_repo", "prominence-chan/prominence-chan")  # GitHub owner/name
+UPSTREAM_BRANCH = get("upstream_branch", "main")
 
 
 def token():

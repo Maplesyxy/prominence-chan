@@ -15,7 +15,7 @@ import config  # noqa: E402
 GENERAL = config.MAIN_CHANNEL
 API = "https://discord.com/api/v10"
 HEADERS = {"Authorization": "Bot " + config.token(),
-           "User-Agent": "DiscordBot (fable-bot, 1)", "Content-Type": "application/json"}
+           "User-Agent": "DiscordBot (https://github.com/prominence-chan/prominence-chan, 1)", "Content-Type": "application/json"}
 
 
 def call(method, path, body=None):

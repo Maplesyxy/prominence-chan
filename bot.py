@@ -9,6 +9,7 @@ import base64, collections, getpass, io, json, math, os, queue, random, re, shut
 import email.utils, urllib.error, urllib.parse, urllib.request
 
 import config  # settings: config.json / env vars (see config.example.json)
+import attribution  # the MIT + github.com/prominence-chan line at the end of the bio
 
 config.require("owner_id", "main_channel_id")
 
@@ -125,9 +126,13 @@ If you stay quiet, output exactly: SKIP
 Otherwise output only the reply text."""
 
 
+PFP_LINE = ""  # filled in once the bot's own avatar is known (after call() exists)
+
+
 def build_persona(mode):
     return (IDENTITY + "\n\n" + SAFETY + "\n\n" + STYLES[mode]
-            + f"\nIn this server you go by \"{NAMES[mode]}\"." + PERSONA_REST)
+            + f"\nIn this server you go by \"{NAMES[mode]}\"."
+            + PERSONA_REST.replace("\n\nYou glance", PFP_LINE + "\n\nYou glance", 1))
 
 
 PERSONA = build_persona(MODE)
@@ -1845,6 +1850,29 @@ _me = call("GET", "https://discord.com/api/v10/users/@me")
 if not _me:
     sys.exit("couldn't log in to Discord: check the bot token (DISCORD_TOKEN / config.json)")
 BOT_ID = _me["id"]
+
+
+def own_pfp_url(me):
+    """Full-size link to this bot's own profile picture ("" if it has none)."""
+    h = me.get("avatar")
+    if not h:
+        return ""
+    return f"https://cdn.discordapp.com/avatars/{me['id']}/{h}.{'gif' if h.startswith('a_') else 'png'}?size=4096"
+
+
+if own_pfp_url(_me):
+    PFP_LINE = ("\nIf someone asks for your profile picture / pfp in full size, just send this link "
+                f"(Discord shows it as the image): {own_pfp_url(_me)}")
+    if config.ATTRIBUTION:  # angle brackets: no second embed under the picture
+        PFP_LINE += f"\nwith this line under it, as is: source: <{config.SOURCE_URL}>"
+    PERSONA = build_persona(MODE)
+
+
+# Attribution: the bio has to end with config.ATTRIBUTION_LINE (MIT + github.com/prominence-chan).
+# Checked at startup, every 10 minutes and whenever config.json changes; put back if missing or edited.
+if config.ATTRIBUTION:
+    attribution.worker(call, want=config.attribution_line, watch=[config.CONFIG_FILE],
+                       log=lambda m: print(m, flush=True))
 GUILD = (call("GET", f"https://discord.com/api/v10/channels/{CHANNEL}") or {}).get("guild_id")
 ME = f"https://discord.com/api/v10/guilds/{GUILD}/members/@me"
 # the server nickname for this boot's mode, so /reset (and startup) can put it back
@@ -5587,7 +5615,10 @@ def set_working(label):
         working = None
         return
     app, what = label if isinstance(label, tuple) else ("Claude Code", label)
-    working = {"type": PLAYING, "name": app, "state": f"▸ {what} · {config.WORK_WHERE}"}
+    state = f"▸ {what} · {config.WORK_WHERE}"
+    if config.ATTRIBUTION and len(state) + len(config.SOURCE_SHORT) + 3 <= 128:  # Discord's cap on state
+        state += f" · {config.SOURCE_SHORT}"
+    working = {"type": PLAYING, "name": app, "state": state}
 
 
 def doing_now():

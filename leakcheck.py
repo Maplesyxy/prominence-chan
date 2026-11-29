@@ -69,7 +69,8 @@ def private_terms():
     for v in (os.environ.get("USER", ""), os.path.basename(os.path.expanduser("~")), socket.gethostname().split(".")[0]):
         if len(v) >= 3 and v.lower() not in ("root", "user", "ubuntu", "admin", "runner", "localhost"):
             terms.add(v)
-    return {t for t in terms if t}
+    public = (config.NAME + " " + config.SOURCE_URL + " " + config.UPSTREAM_REPO).lower()
+    return {t for t in terms if t and t.lower() not in public}  # the bot's own public name isn't a leak
 
 
 def pattern_file():

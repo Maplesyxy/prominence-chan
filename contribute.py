@@ -272,7 +272,8 @@ def batch(dry_run=False):
     trailers = "\n".join("Co-authored-by: " + c for c in coauthors(login))
     msg = f"{title}\n\n" + "\n".join(f"- {i['title']}" for i in res["items"]) + "\n\n" + trailers
     name = config.get("git_name") or login
-    email = config.get("git_email") or f"{login}@users.noreply.github.com"
+    uid = run(["gh", "api", "user", "--jq", ".id"], check=False)
+    email = config.get("git_email") or f"{uid + '+' if uid else ''}{login}@users.noreply.github.com"
     run(["git", "add", "-A"], cwd=CLONE)
     run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "--quiet", "-m", msg], cwd=CLONE)
     hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD") + leakcheck.check_text(msg, "commit message", CLONE)

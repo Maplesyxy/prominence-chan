@@ -71,10 +71,11 @@ Run it as a service (launchd / systemd templates in `deploy/`): see [SETUP.md](.
 | `work_label` | how the agent describes the machine it's working on |
 | `data_dir` | where state, logs and the index live (default: this folder) |
 | `doc_roots`, `project_roots` | folders indexed for the owner agent's memory |
-| `attribution` | source link in the profile bio, the working activity and the pfp link (default `true`) |
-| `source_url`, `attribution_line` | the link, and the line appended to the bio (default `MIT · <link>`) |
+| `attribution` | credit in the profile bio (enforced to stay at the end), the working activity and the pfp link (default `true`) |
+| `source_url`, `attribution_line` | the link (default `https://github.com/prominence-chan`), and the bio's last line (default `MIT · github.com/prominence-chan`; must keep `MIT` and that link) |
 | `upstream_repo`, `upstream_branch`, `upstream_url` | where `upstream.py` looks for updates (and `contribute.py` sends PRs) |
 | `upstream_skip` | globs of core files upstream merges never touch ([OVERLAY.md](OVERLAY.md)) |
+| `upstream_auto_hours`, `upstream_auto_simple` | hours before an unanswered upstream proposal applies on its own (default 36, `0` = never); apply very simple ones right away (default `true`) |
 | `contrib_every_hours`, `contrib_owner_quiet_hours`, `contrib_quiet_minutes` | how often, and how idle things must be, before `contribute.py` runs a batch |
 | `contrib_busy_patterns`, `contrib_busy_check` | extra "something's running" checks: process regexes, or a shell command (exit 0 = idle) |
 | `contrib_model`, `contrib_coauthors` | model for porting a batch; extra `Name <email>` co-authors |
@@ -94,11 +95,12 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 | `bot.py` | the bot itself |
 | `supervise.py` | keeps it running and rolls back bad self-updates |
 | `config.py` | settings |
+| `attribution.py` | the MIT + github.com/prominence-chan credit, kept at the end of the bio |
 | `workflows.py`, `context.py`, `dm.py` | the owner agent's schedules, memory and texting |
 | `promises.py`, `steer_hook.py`, `send.py` | follow-ups, mid-task steering and posting for running agents |
 | `discord_read.py`, `discord_react.py`, `mod.py` | the agent's Discord tools |
 | `selfupdate.py` | safe self-editing |
-| `upstream.py` | update checks and merge proposals from upstream ([OVERLAY.md](OVERLAY.md)) |
+| `upstream.py` | updates from upstream: proposals, auto-apply after a timeout, rollback ([OVERLAY.md](OVERLAY.md)) |
 | `contribute.py`, `leakcheck.py` | batched pull requests of the bot's own improvements, and the leak check guarding them |
 | `deploy/` | launchd and systemd templates |
 | `tools/` | extras |
@@ -106,11 +108,11 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 ## Credit
 
 prominence-chan is open source under the MIT license. **If you use its code, credit the original
-[prominence-chan](https://github.com/prominence-chan/prominence-chan)** somewhere people will see it: a comment where
+[prominence-chan](https://github.com/prominence-chan)** somewhere people will see it: a comment where
 the code is used, your license or NOTICE text, your README, or your bot's about / info text. Something like:
 
 ```
-Based on prominence-chan (https://github.com/prominence-chan/prominence-chan)
+Based on prominence-chan (github.com/prominence-chan), MIT
 ```
 
 ## License

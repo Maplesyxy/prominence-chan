@@ -3,18 +3,35 @@ Zero-LLM until there's something new: meant for launchd / cron / a systemd timer
 Run with python3, from anywhere:
 
   upstream.py check          fetch; if upstream has new commits since the last check, prepare a merge
-                             proposal, have the fast model summarize what changed and DM it to the owner.
-                             Prints "up to date" and exits 0 otherwise (no model call, no DM)
-  upstream.py status         tracked base, upstream head, the pending proposal
+                             proposal. Simple ones (credit/license, docs, purely cosmetic) are applied
+                             right away; the rest are DMed to the owner (fast-model summary) and applied
+                             on their own after "upstream_auto_hours" (default 36) unless held. Also
+                             applies a pending proposal whose time is up. Prints "up to date" and exits 0
+                             when there's nothing (no model call, no DM)
+  upstream.py status         tracked base, upstream head, the pending proposal and when it auto-applies
   upstream.py show           the pending proposal in full (per-file result, where the files are)
   upstream.py apply [--clean-only]
-                             take the pending proposal: snapshot, copy the merged files in, check, log,
-                             queue a restart (selfupdate.py). Refuses while any file has conflicts unless
-                             --clean-only (then those files stay as they are and remain listed)
+                             take the pending proposal now: snapshot, copy the merged files in, check,
+                             log, queue a restart (selfupdate.py). Refuses while any file has conflicts
+                             unless --clean-only (then those files stay as they are and remain listed)
+  upstream.py hold           the owner said no / wait: never auto-apply the pending proposal (or later
+                             ones) until `apply`, `skip`, `base` or `unhold`
+  upstream.py unhold         let auto-apply run again
+  upstream.py rollback       undo the last apply (the exact files it replaced), log, queue a restart;
+                             the proposal stays pending, on hold
   upstream.py skip           mark upstream's current head as handled without applying anything
   upstream.py base <commit>  set the upstream commit this install is in sync with
 
-Nothing is ever applied on its own: `check` only proposes. How a merge works (core / overlay):
+What applies without the owner (always snapshotted first, rollback kept, the owner told in one line after):
+  - right away: changes classified simple = only docs/assets, comment/whitespace-only code, or credit/
+    license text. Zero-LLM heuristics first (AST compare, size, red-flag words), then the fast model has to
+    agree; anything touching logic, permissions, persona/voice/prompts, safety rules, config semantics or
+    performance is not simple. "upstream_auto_simple": false turns this off.
+  - after the timeout: everything else that merges clean. "upstream_auto_hours": 0 means never.
+  Never on their own: conflicts/collisions, a held proposal, or a base that isn't an ancestor of upstream's
+  head (upstream rewrote history or this install tracks a side branch: a diff could undo things).
+
+How a merge works (core / overlay):
   - core = the files upstream tracks. Each one changed upstream is merged three ways: the base version
     (upstream at the last commit this install took) -> upstream's new version, applied onto the local
     file. Local edits to core files (self-updates, the owner's tweaks) survive; where both sides
@@ -25,7 +42,7 @@ Nothing is ever applied on its own: `check` only proposes. How a merge works (co
     upstream whose name you already use is reported as a collision, not overwritten.
   - "upstream_skip" (config, list of globs): core files you've taken over completely; never merged.
 """
-import fnmatch, json, os, shutil, subprocess, sys, time, urllib.request
+import ast, fnmatch, json, os, re, shutil, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,6 +55,16 @@ PROPOSALS = os.path.join(WORK, "proposals")
 SKIP = config.get_list("upstream_skip")
 REMOTE = config.get("upstream_url") or f"https://github.com/{config.UPSTREAM_REPO}.git"  # any git URL works
 BRANCH = config.UPSTREAM_BRANCH
+AUTO_HOURS = float(config.get("upstream_auto_hours", 36) or 0)  # 0: never apply on a timer
+AUTO_SIMPLE = config.get_bool("upstream_auto_simple", True)     # apply simple changes right away
+DOC_EXT = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")  # not .txt: data/*.txt is read by the code
+SIMPLE_MAX_LINES = 60   # changed lines, at most, in a change that can count as simple
+CREDIT = re.compile(r"\bMIT\b|licen[cs]e|attribution|credit|copyright|SOURCE_(URL|SHORT)|github\.com/prominence-chan", re.I)
+RED_FLAG = re.compile(r"permission|bypass|dangerous|sandbox|safety|safe\b|persona|identity|style|voice|prompt|system|"
+                      r"rule|admin|owner|allow|deny|token|secret|password|subprocess|os\.system|exec\(|eval\(|"
+                      r"^\s*(import|from)\s|rm -|delete|remove|get(_bool|_list|_dict)?\(|environ|timeout|sleep|"
+                      r"interval|every|model|effort|gate|chance|limit|cooldown|retry|thread|lock|def |class |lambda|"
+                      r"return|if |while |for |try:|except", re.I)
 
 
 def load_state():
@@ -198,6 +225,86 @@ def dm_owner(text, source="upstream"):
         pass
 
 
+def _strip_docstrings(tree):
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) \
+                and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+            body[0].value.value = ""
+    return ast.dump(tree, include_attributes=False)
+
+
+def same_code(old, new):
+    """True when two versions of a .py file differ only in comments, whitespace and docstrings."""
+    try:
+        return _strip_docstrings(ast.parse(old or b"")) == _strip_docstrings(ast.parse(new or b""))
+    except (SyntaxError, ValueError):
+        return False
+
+
+def classify(prop):
+    """Is this proposal simple enough to apply without asking? -> (simple, why). Conservative: any doubt
+    is "not simple". Zero-LLM heuristics decide most cases; the fast model has the last word on the rest."""
+    take = [f for f in prop["files"] if f["result"].startswith(("clean", "new"))]
+    _, bad = counts(prop)
+    if bad or not take:
+        return False, "conflicts" if bad else "nothing to take"
+    if not ancestor(prop["base"], prop["head"]):
+        return False, "base isn't an ancestor of upstream's head"
+    code = []
+    for f in take:
+        path = f["path"]
+        if path.endswith(DOC_EXT) or os.path.basename(path).upper().startswith("LICENSE"):
+            continue                                   # docs and pictures
+        if not path.endswith(".py") or f["status"] == "A":
+            return False, f"{path}: not a doc, or a new file"
+        if same_code(show(prop["base"], path), show(prop["head"], path)):
+            continue                                   # comments / whitespace / docstrings only
+        code.append(path)
+    if not code:
+        return True, "docs, comments or whitespace only"
+    diff = git("diff", "-U0", prop["base"], prop["head"], "--", *code)
+    changed = [ln[1:] for ln in diff.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    if len(changed) > SIMPLE_MAX_LINES:
+        return False, f"{len(changed)} changed lines"
+    for ln in changed:
+        bare = ln.strip()
+        if not bare or bare.startswith("#"):
+            continue
+        if not CREDIT.search(ln) and RED_FLAG.search(ln):
+            return False, f"touches code: {bare[:80]}"
+    # what's left is small, red-flag-free or credit-related: the fast model has to call it simple too
+    prompt = ("You review an upstream change to a Discord bot's code before it is applied to someone's running "
+              "copy WITHOUT asking them. Answer with one line of JSON only: "
+              '{"simple": true|false, "kind": "credit|license|cosmetic|other", "why": "<10 words>"}. '
+              "simple=true ONLY if the change is purely about license/credit/attribution (e.g. the source link "
+              "or the MIT credit line the bot shows: changing where that link points or how the credit is worded "
+              "is credit, kind=credit), or purely cosmetic (wording of user-facing strings that are not "
+              "instructions to a model, formatting, names) and cannot change behavior or performance. "
+              "simple=false if it touches any logic or "
+              "control flow, permissions, what the bot may do, persona/voice/prompt text, safety rules, "
+              "config keys or their meaning, timings, models, or if you are at all unsure.\n\nDiff:\n" + diff[:8000])
+    try:
+        r = subprocess.run([config.CLAUDE, "-p", "--model", config.FAST_MODEL, "--output-format", "text"],
+                           input=prompt, capture_output=True, text=True, timeout=180)
+        m = re.search(r"\{.*\}", r.stdout or "", re.S)
+        verdict = json.loads(m.group(0)) if m else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        verdict = {}
+    if verdict.get("simple") is True and verdict.get("kind") in ("credit", "license", "cosmetic"):
+        return True, f"{verdict['kind']}: {str(verdict.get('why', ''))[:80]}"
+    return False, "model: " + (str(verdict.get("why", "")) or "no clear answer")[:80]
+
+
+def ancestor(base, head):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", base, head], cwd=CLONE,
+                          capture_output=True, timeout=60).returncode == 0
+
+
+def when(ts):
+    return time.strftime("%a %H:%M", time.localtime(ts))
+
+
 def check():
     head = fetch()
     st = load_state()
@@ -208,22 +315,57 @@ def check():
         if st["base"] == head:
             return 0
     if st.get("notified") == head:
-        print("up to date")
-        return 0
+        return auto_due()
     prop = propose(st["base"], head)
     st["proposal"], st["notified"] = prop["dir"], head
+    st.pop("auto_at", None)
     save_state(st)
     take, bad = counts(prop)
     if not take and not bad:
         print("new upstream commits, nothing to merge here")
         return 0
     n = len(prop["log"].splitlines())
+    simple, why = classify(prop) if AUTO_SIMPLE and not st.get("held") else (False, "")
+    if simple:
+        print(f"simple change ({why}): applying now")
+        if apply(False, quiet=True) == 0:
+            dm_owner(f"took {n} upstream commit{'s' if n != 1 else ''} on my own ({why}), {take} "
+                     f"file{'s' if take != 1 else ''}. undo: `python3 {os.path.join(HERE, 'upstream.py')} rollback`")
+        return 0
+    auto = (not bad and not st.get("held") and AUTO_HOURS > 0 and ancestor(prop["base"], prop["head"]))
+    if auto:
+        st["auto_at"] = time.time() + AUTO_HOURS * 3600
+        save_state(st)
     tail = f"{take} file{'s' if take != 1 else ''} would merge clean" + (
         f", {bad} need a hand (conflicts, see {prop['dir']}/upstream.diff)" if bad else "")
+    if auto:
+        tail += (f". it goes in on its own {when(st['auto_at'])} (snapshot first) unless you say hold. "
+                 "say merge upstream to take it now, or skip")
+    else:
+        tail += (". nothing applied yet" + (" (on hold)" if st.get("held") else "") + ": say merge upstream, or "
+                 f"`python3 {os.path.join(HERE, 'upstream.py')} apply`")
     dm_owner(f"upstream has {n} new commit{'s' if n != 1 else ''} ({config.UPSTREAM_REPO}):\n"
-             + summarize(prop) + f"\n\n{tail}. nothing applied yet: say merge upstream, or "
-             f"`python3 {os.path.join(HERE, 'upstream.py')} apply`")
-    print(f"proposal {prop['dir']}: {take} to take, {bad} conflicts")
+             + summarize(prop) + f"\n\n{tail}")
+    print(f"proposal {prop['dir']}: {take} to take, {bad} conflicts" + (f", auto {when(st['auto_at'])}" if auto else ""))
+    return 0
+
+
+def auto_due():
+    """A pending proposal whose timeout has passed, and nobody said hold: apply it and tell the owner."""
+    st, prop = pending()
+    if not prop or not st.get("auto_at") or st.get("held") or time.time() < st["auto_at"]:
+        print("up to date" if not prop else "pending proposal, waiting")
+        return 0
+    take, bad = counts(prop)
+    if bad or not ancestor(prop["base"], prop["head"]):
+        st.pop("auto_at", None)
+        save_state(st)
+        print("pending proposal can't be applied on its own anymore")
+        return 0
+    if apply(False, quiet=True) == 0:
+        dm_owner(f"no word on the upstream merge from {when(prop['time'])}, so i took it: {take} "
+                 f"file{'s' if take != 1 else ''}, snapshot first. undo: "
+                 f"`python3 {os.path.join(HERE, 'upstream.py')} rollback`")
     return 0
 
 
@@ -234,7 +376,7 @@ def pending():
     return st, json.load(open(os.path.join(st["proposal"], "proposal.json")))
 
 
-def apply(clean_only):
+def apply(clean_only, quiet=False):
     st, prop = pending()
     if not prop:
         print("no pending proposal (upstream.py check makes one)")
@@ -252,27 +394,40 @@ def apply(clean_only):
         r = subprocess.run([sys.executable, sp, "snapshot", f"upstream merge {prop['head'][:12]}"],
                            capture_output=True, text=True)
         snap = r.stdout.strip().split("snapshot:", 1)[-1].strip()
+        before = os.path.join(prop["dir"], "before")   # the exact files replaced, for rollback
+        shutil.rmtree(before, ignore_errors=True)
         backup = {}
         for f in todo:
             dest = os.path.join(HERE, f["path"])
             backup[dest] = open(dest, "rb").read() if os.path.exists(dest) else None
+            if backup[dest] is not None:
+                keep = os.path.join(before, f["path"])
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.copy2(dest, keep)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy2(os.path.join(prop["dir"], "files", f["path"]), dest)
         r = subprocess.run([sys.executable, sp, "check"], capture_output=True, text=True)
         if r.returncode:
-            for dest, blob in backup.items():
-                if blob is None:
-                    os.remove(dest)
-                else:
-                    open(dest, "wb").write(blob)
+            restore(backup)
             print("merged code doesn't pass selfupdate.py check, put everything back:\n" + r.stdout)
+            st.pop("auto_at", None)
+            save_state(st)
+            if quiet:
+                dm_owner(f"tried to take upstream {prop['head'][:7]} but it fails selfupdate.py check here, "
+                         f"so i left everything as it was. details: {prop['dir']}")
             return 1
         names = ", ".join(f["path"] for f in todo)
         subprocess.run([sys.executable, sp, "log", f"upstream merge {prop['base'][:7]}..{prop['head'][:7]}: {names}"
-                        + (f" ({bad} conflicting file(s) left as they were)" if bad else "")])
+                        + (f" ({bad} conflicting file(s) left as they were)" if bad else "")
+                        + (" (applied on its own)" if quiet else "")])
+        st["last_apply"] = {"base": prop["base"], "head": prop["head"], "dir": prop["dir"], "snapshot": snap,
+                            "files": [{"path": f["path"], "existed": backup[os.path.join(HERE, f["path"])] is not None}
+                                      for f in todo], "time": time.time()}
         print(f"applied {len(todo)} file(s) (snapshot {snap})")
         if any(f["path"].endswith(".py") for f in todo):
             subprocess.run([sys.executable, sp, "restart", f"upstream merge {prop['head'][:12]}"])
+    st.pop("auto_at", None)
+    st.pop("held", None)
     if not bad:
         st["base"] = prop["head"]
         st.pop("proposal", None)
@@ -280,6 +435,45 @@ def apply(clean_only):
         prop["files"] = [f for f in prop["files"] if f not in todo]
         json.dump(prop, open(os.path.join(prop["dir"], "proposal.json"), "w"), indent=1)
     save_state(st)
+    return 0
+
+
+def restore(backup):
+    for dest, blob in backup.items():
+        if blob is None:
+            if os.path.exists(dest):
+                os.remove(dest)
+        else:
+            open(dest, "wb").write(blob)
+
+
+def rollback():
+    """Put back exactly the files the last apply replaced; its proposal goes back to pending, on hold."""
+    st = load_state()
+    last = st.get("last_apply")
+    if not last:
+        print("nothing to roll back")
+        return 1
+    sp = os.path.join(HERE, "selfupdate.py")
+    subprocess.run([sys.executable, sp, "snapshot", f"before rolling back upstream merge {last['head'][:12]}"],
+                   capture_output=True, text=True)
+    backup = {}
+    for f in last["files"]:
+        dest = os.path.join(HERE, f["path"])
+        keep = os.path.join(last["dir"], "before", f["path"])
+        backup[dest] = open(keep, "rb").read() if f["existed"] and os.path.exists(keep) else None
+    restore(backup)
+    st["base"] = last["base"]
+    st["proposal"] = last["dir"]
+    st["held"] = True
+    st.pop("auto_at", None)
+    st.pop("last_apply", None)
+    save_state(st)
+    subprocess.run([sys.executable, sp, "log", f"rolled back upstream merge {last['base'][:7]}..{last['head'][:7]} "
+                    f"({len(last['files'])} file(s)); proposal on hold"])
+    if any(f["path"].endswith(".py") for f in last["files"]):
+        subprocess.run([sys.executable, sp, "restart", f"rolled back upstream merge {last['head'][:12]}"])
+    print(f"rolled back {len(last['files'])} file(s); the proposal is pending again, on hold")
     return 0
 
 
@@ -295,18 +489,38 @@ def main(argv):
             print("no pending proposal")
         else:
             take, bad = counts(prop)
-            print(f"proposal {prop['dir']}: {take} to take, {bad} need a hand")
+            print(f"proposal {prop['dir']}: {take} to take, {bad} need a hand"
+                  + (", on hold" if st.get("held") else f", applies on its own {when(st['auto_at'])}"
+                     if st.get("auto_at") else ", waits for the owner"))
             if cmd == "show":
                 print(prop["log"])
                 for f in prop["files"]:
                     print(f"  {f['status']} {f['path']}: {f['result']}")
+        if st.get("last_apply"):
+            print(f"last apply: {st['last_apply']['head'][:12]} at {when(st['last_apply']['time'])} (rollback undoes it)")
         return 0
     if cmd == "apply":
         return apply("--clean-only" in argv)
+    if cmd in ("hold", "unhold"):
+        st, prop = pending()
+        if cmd == "hold":
+            st["held"] = True
+            st.pop("auto_at", None)
+        else:
+            st.pop("held", None)
+            if prop and AUTO_HOURS > 0 and not counts(prop)[1]:
+                st["auto_at"] = time.time() + AUTO_HOURS * 3600
+        save_state(st)
+        print("on hold: nothing applies on its own until apply/skip/unhold" if cmd == "hold" else
+              "auto-apply back on" + (f", pending proposal goes in {when(st['auto_at'])}" if st.get("auto_at") else ""))
+        return 0
+    if cmd == "rollback":
+        return rollback()
     if cmd == "skip":
         st = load_state()
         st["base"] = st["notified"] = fetch()
-        st.pop("proposal", None)
+        for k in ("proposal", "auto_at", "held"):
+            st.pop(k, None)
         save_state(st)
         print("base is now", st["base"][:12])
         return 0
@@ -314,7 +528,8 @@ def main(argv):
         fetch()
         st = load_state()
         st["base"] = git("rev-parse", argv[1]).strip()
-        st.pop("proposal", None)
+        for k in ("proposal", "auto_at", "held"):
+            st.pop(k, None)
         st["notified"] = None
         save_state(st)
         print("base is now", st["base"][:12])

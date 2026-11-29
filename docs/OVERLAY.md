@@ -42,6 +42,21 @@ changelog and queues a restart. The supervisor rolls the merge back if the new c
 With conflicts present, `apply` refuses unless you pass `--clean-only`; the conflicting files stay listed
 until a later proposal covers them. `upstream.py skip` marks the current head as handled without taking it.
 
+### When it applies without you
+
+- **Right away, if it's very simple**: only docs/pictures, comment/whitespace/docstring-only code (compared by
+  AST), or credit/license text. Small diffs with no logic, permission, persona/prompt, safety, config, timing or
+  model words get a second opinion from the fast model, which has to call it credit, license or cosmetic.
+  Anything else is not simple. `"upstream_auto_simple": false` turns this off.
+- **After a timeout**, for everything else that merges clean: the DM says when (`upstream_auto_hours`, default
+  36; `0` = only when you say so). `upstream.py hold` stops the timer (for this and later proposals, until
+  `apply`, `skip` or `unhold`).
+- **Never**: conflicts or collisions, a held proposal, or a base that isn't an ancestor of upstream's head
+  (rewritten history, or an install tracking a side branch, where the diff could undo things).
+
+Either way it snapshots first, keeps the exact files it replaced, and DMs you one line afterwards.
+`upstream.py rollback` puts those files back and leaves the proposal pending, on hold.
+
 Plain git users can also just `git pull`: the overlay is git-ignored, so a pull only ever touches core
 files. `upstream.py` is for installs whose core files carry local edits (self-updates included), where a pull
 would stop on a dirty tree.
@@ -55,4 +70,4 @@ would stop on a dirty tree.
 3. List the core files you've rewritten beyond recognition in `upstream_skip`, along with docs you don't
    want copied in (`README.md`, `docs/*`, `assets/*`, ...).
 4. `python3 upstream.py check` once: it records the current upstream head as the base. From then on every
-   upstream change arrives as a proposal.
+   upstream change arrives as a proposal (see above for which ones apply on their own).

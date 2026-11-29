@@ -9,6 +9,7 @@ import base64, collections, getpass, io, json, math, os, queue, random, re, shut
 import email.utils, urllib.error, urllib.parse, urllib.request
 
 import config  # settings: config.json / env vars (see config.example.json)
+import attribution  # the MIT + github.com/prominence-chan line at the end of the bio
 
 config.require("owner_id", "main_channel_id")
 
@@ -1867,23 +1868,11 @@ if own_pfp_url(_me):
     PERSONA = build_persona(MODE)
 
 
-def ensure_bio():
-    """Attribution in the bot's profile bio (the application's description, max 400 characters):
-    appends config.ATTRIBUTION_LINE once, keeping whatever bio is there."""
-    if not config.ATTRIBUTION:
-        return
-    app = call("GET", "https://discord.com/api/v10/applications/@me", quiet=(401, 403)) or {}
-    desc = (app.get("description") or "").rstrip()
-    if not app or config.SOURCE_SHORT.lower() in desc.lower():
-        return
-    line = config.ATTRIBUTION_LINE
-    desc = desc[:400 - len(line) - 2].rstrip()
-    if call("PATCH", "https://discord.com/api/v10/applications/@me",
-            {"description": (desc + "\n\n" + line).strip()}) is not None:
-        print("profile bio: added the source line", flush=True)
-
-
-threading.Thread(target=ensure_bio, daemon=True).start()
+# Attribution: the bio has to end with config.ATTRIBUTION_LINE (MIT + github.com/prominence-chan).
+# Checked at startup, every 10 minutes and whenever config.json changes; put back if missing or edited.
+if config.ATTRIBUTION:
+    attribution.worker(call, want=config.attribution_line, watch=[config.CONFIG_FILE],
+                       log=lambda m: print(m, flush=True))
 GUILD = (call("GET", f"https://discord.com/api/v10/channels/{CHANNEL}") or {}).get("guild_id")
 ME = f"https://discord.com/api/v10/guilds/{GUILD}/members/@me"
 # the server nickname for this boot's mode, so /reset (and startup) can put it back

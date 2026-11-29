@@ -128,16 +128,24 @@ Check `bot.log` after a minute: it should say it logged in, with no tracebacks.
 
 ## 7. Attribution
 
-On by default: the bot appends `MIT · github.com/prominence-chan/prominence-chan` to its profile bio once,
-shows the source link after its "working on ..." activity, and puts it under its full-size profile picture
-link when someone asks for that. `source_url` and `attribution_line` change the text; `"attribution": false`
-turns it all off. The MIT license still asks you to keep the copyright notice with the code.
+On by default: the bot's profile bio ends with `MIT · github.com/prominence-chan`, its "working on ..."
+activity ends with `github.com/prominence-chan`, and the link goes under its full-size profile picture when
+someone asks for that. The bio line is enforced, not added once: the bot checks it at startup, every 10
+minutes and whenever `config.json` changes, and puts it back at the end if it's missing or was edited
+(the rest of the bio is yours). `attribution_line` rewords it, but it has to keep `MIT` and
+`github.com/prominence-chan` (otherwise the default is used). Discord doesn't render masked links
+(`[text](url)`) in bios, so the default is plain text. The MIT license also asks you to keep the copyright
+notice with the code.
 
 ## 8. Optional: updates from upstream
 
 `upstream.py check` costs nothing until upstream has new commits; then it prepares a merge proposal, has the
-fast model summarize the changes and DMs you. Nothing is applied until you say so (`upstream.py apply`, or
-just tell the bot "merge upstream").
+fast model summarize the changes and DMs you. You can take it right away ("merge upstream" to the bot, or
+`upstream.py apply`), hold it (`upstream.py hold`) or skip it (`upstream.py skip`); if you don't answer, it
+applies on its own after `upstream_auto_hours` (default 36, `0` = never). Very simple changes (credit/license
+text, docs, comment-only or cosmetic edits, checked by diff heuristics and then the fast model) are applied
+right away and you get one line about it. Anything touching logic, permissions, persona/voice, safety rules
+or config semantics always waits. Every apply snapshots first; `upstream.py rollback` undoes the last one.
 
 ```sh
 python3 upstream.py check     # the first run only records where you are

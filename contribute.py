@@ -27,7 +27,7 @@ contrib_busy_check (a shell command: exit 0 = idle), contrib_model (default clau
 contrib_coauthors (["Name <email>", ...]), contrib_review (false: true = commit, DM the owner and wait for
 `send`), gh_config_dir (which gh login to use), leak_patterns_file.
 """
-import glob, json, os, re, shutil, subprocess, sys, time
+import fcntl, glob, json, os, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -225,8 +225,8 @@ def coauthors(login):
 def body_text(res, entries_n):
     lines = [f"- **{i['title']}**: {i['why']}" for i in res["items"]]
     return ("Improvements the bot made to itself while running, batched and ported to the public code.\n\n"
-            + "\n".join(lines) + f"\n\nBatch of {entries_n} self-update(s); each change was tested on a live "
-            "install before being ported here.")
+            + "\n".join(lines) + f"\n\nFrom a batch of {entries_n} self-update(s). Each change ran on a live install "
+            "first; the port itself is checked with py_compile and pyflakes.")
 
 
 def batch(dry_run=False):
@@ -276,7 +276,7 @@ def batch(dry_run=False):
     email = config.get("git_email") or f"{uid + '+' if uid else ''}{login}@users.noreply.github.com"
     run(["git", "add", "-A"], cwd=CLONE)
     run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "--quiet", "-m", msg], cwd=CLONE)
-    hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD") + leakcheck.check_text(msg, "commit message", CLONE)
+    hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD") + leakcheck.check_text(without_trailers(msg), "commit message", CLONE)
     if hits:
         raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
     st = load_state()
@@ -302,7 +302,7 @@ def send():
     run(["git", "checkout", "--quiet", p["branch"]], cwd=CLONE)
     base = run(["git", "merge-base", "origin/" + upstream.BRANCH, "HEAD"], cwd=CLONE)
     msg = run(["git", "log", "-1", "--format=%B"], cwd=CLONE)
-    hits = (leakcheck.check_diff(CLONE, f"{base}..HEAD") + leakcheck.check_text(msg, "commit message", CLONE)
+    hits = (leakcheck.check_diff(CLONE, f"{base}..HEAD") + leakcheck.check_text(without_trailers(msg), "commit message", CLONE)
             + leakcheck.check_text(p["title"] + "\n" + p["body"], "issue/PR text", CLONE))
     if hits:
         raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
@@ -333,6 +333,11 @@ def finish(st, result):
 
 class LeakError(Exception):
     pass
+
+
+def without_trailers(msg):
+    """The commit message minus its Co-authored-by lines (configured on purpose, so not leaks)."""
+    return "\n".join(l for l in msg.splitlines() if not l.lower().startswith("co-authored-by:"))
 
 
 def main(argv):
@@ -369,6 +374,12 @@ def main(argv):
         print("preflight:", preflight() or "would run now")
         return 0
     if cmd == "run":
+        lock = open(config.data(".contrib.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("not now: another batch is running")
+            return QUIET
         why = preflight("--force" in argv)
         if why:
             print("not now:", why)

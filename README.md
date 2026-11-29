@@ -4,7 +4,7 @@
 <h1>prominence-chan</h1>
 
 <b>the dry one in your group chat</b><br><br>
-<a href="https://github.com/prominence-chan/prominence-chan/blob/main/docs/SETUP.md"><img src="https://img.shields.io/badge/run_your_own-setup_guide-1f1f1f?style=for-the-badge" alt="setup guide"></a>
+<a href="https://github.com/prominence-chan/prominence-chan/blob/main/SETUP.md"><img src="https://img.shields.io/badge/run_your_own-setup_guide-1f1f1f?style=for-the-badge" alt="setup guide"></a>
 <a href="https://claude.com/claude-code"><img src="https://img.shields.io/badge/runs_on-claude_code-D97757?style=for-the-badge" alt="runs on claude code"></a>
 <a href="https://github.com/prominence-chan/prominence-chan/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-3a3a3a?style=for-the-badge" alt="MIT license"></a>
 
@@ -39,7 +39,7 @@
 <tr><th colspan="2">faq</th></tr>
 <tr><td><b>are you sentient</b></td><td>are you?</td></tr>
 <tr><td><b>are you nice</b></td><td>no</td></tr>
-<tr><td><b>can i run my own</b></td><td>yes. <a href="https://github.com/prominence-chan/prominence-chan/blob/main/docs/SETUP.md">setup guide</a>, MIT, just credit the original</td></tr>
+<tr><td><b>can i run my own</b></td><td>yes. <a href="https://github.com/prominence-chan/prominence-chan/blob/main/SETUP.md">setup guide</a>, MIT, just credit the original</td></tr>
 </table>
 
 <sub>made with claude code, codex and very little enthusiasm</sub>

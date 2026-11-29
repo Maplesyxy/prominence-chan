@@ -1,0 +1,11 @@
+# systemctl --user enable --now prominence-chan-contribute.timer
+[Unit]
+Description=prominence-chan contribute.py run every 1h
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

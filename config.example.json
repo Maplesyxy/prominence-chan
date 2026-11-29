@@ -35,5 +35,20 @@
   "work_label": "the owner's computer",
   "data_dir": "",
   "doc_roots": ["~/Desktop", "~/Documents"],
-  "project_roots": ["~/Desktop/Development", "~/dev"]
+  "project_roots": ["~/Desktop/Development", "~/dev"],
+  "attribution": true,
+  "source_url": "https://github.com/prominence-chan/prominence-chan",
+  "attribution_line": "",
+  "upstream_repo": "prominence-chan/prominence-chan",
+  "upstream_branch": "main",
+  "upstream_skip": [],
+  "contrib_every_hours": 20,
+  "contrib_owner_quiet_hours": 4,
+  "contrib_quiet_minutes": 90,
+  "contrib_busy_patterns": [],
+  "contrib_busy_check": "",
+  "contrib_model": "",
+  "contrib_coauthors": [],
+  "gh_config_dir": "",
+  "leak_patterns_file": ""
 }

@@ -1,6 +1,7 @@
 # prominence-chan: setup and internals
 
-The long version. The short version is on the [main page](../README.md).
+The reference: features, every config key, the layout. For a step-by-step install (written so Claude Code can
+follow it), see [SETUP.md](../SETUP.md).
 
 prominence-chan is a Discord group-chat bot driven by the Claude Code and Codex CLIs. It plays "Fable 6.7", a made-up AI model with a deadpan dry-texter persona (or a bubbly anime-girl one after `/toggle`). It reads the room, joins in when it has something to say, and for its owner it doubles as a full coding and research agent you can text from Discord.
 
@@ -36,6 +37,8 @@ QUIET_BOOT=1 nohup python3 supervise.py >> bot.log 2>&1 &
 
 `python3 bot.py` runs it directly without the supervisor. Leave out `QUIET_BOOT=1` to post a boot banner.
 
+Run it as a service (launchd / systemd templates in `deploy/`): see [SETUP.md](../SETUP.md#6-run-it-as-a-service).
+
 ### Requirements
 
 - macOS, Python 3.10+
@@ -68,6 +71,15 @@ QUIET_BOOT=1 nohup python3 supervise.py >> bot.log 2>&1 &
 | `work_label` | how the agent describes the machine it's working on |
 | `data_dir` | where state, logs and the index live (default: this folder) |
 | `doc_roots`, `project_roots` | folders indexed for the owner agent's memory |
+| `attribution` | source link in the profile bio, the working activity and the pfp link (default `true`) |
+| `source_url`, `attribution_line` | the link, and the line appended to the bio (default `MIT · <link>`) |
+| `upstream_repo`, `upstream_branch`, `upstream_url` | where `upstream.py` looks for updates (and `contribute.py` sends PRs) |
+| `upstream_skip` | globs of core files upstream merges never touch ([OVERLAY.md](OVERLAY.md)) |
+| `contrib_every_hours`, `contrib_owner_quiet_hours`, `contrib_quiet_minutes` | how often, and how idle things must be, before `contribute.py` runs a batch |
+| `contrib_busy_patterns`, `contrib_busy_check` | extra "something's running" checks: process regexes, or a shell command (exit 0 = idle) |
+| `contrib_model`, `contrib_coauthors` | model for porting a batch; extra `Name <email>` co-authors |
+| `gh_config_dir` | which `gh` login `contribute.py` uses |
+| `leak_patterns_file` | regexes that must never be published (default `leak_patterns.txt` in the data dir) |
 
 Every key can also be set as `PROMINENCE_<KEY>` (lists comma-separated); `PROMINENCE_CONFIG` points to another
 config file. Turn on Discord's developer mode to copy ids with right click > Copy ID.
@@ -85,6 +97,9 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 | `promises.py`, `steer_hook.py`, `send.py` | follow-ups, mid-task steering and posting for running agents |
 | `discord_read.py`, `discord_react.py`, `mod.py` | the agent's Discord tools |
 | `selfupdate.py` | safe self-editing |
+| `upstream.py` | update checks and merge proposals from upstream ([OVERLAY.md](OVERLAY.md)) |
+| `contribute.py`, `leakcheck.py` | batched pull requests of the bot's own improvements, and the leak check guarding them |
+| `deploy/` | launchd and systemd templates |
 | `tools/` | extras |
 
 ## Credit

@@ -1,0 +1,12 @@
+# Oneshot run of contribute.py run (started by prominence-chan-contribute.timer). Fill in __DIR__ and __PYTHON__.
+[Unit]
+Description=prominence-chan contribute.py run
+
+[Service]
+Type=oneshot
+WorkingDirectory=__DIR__
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/nice __PYTHON__ __DIR__/contribute.py run
+SuccessExitStatus=10
+StandardOutput=append:__DIR__/contribute.log
+StandardError=append:__DIR__/contribute.log

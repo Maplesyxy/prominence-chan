@@ -5,7 +5,7 @@ variable PROMINENCE_<KEY> (e.g. PROMINENCE_OWNER_ID) overrides any key. The bot 
 DISCORD_TOKEN, else "token" in config.json, else a token.txt in the data dir. See
 config.example.json for every key. Importing this module never touches the network.
 """
-import json, os, sys
+import json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.environ.get("PROMINENCE_CONFIG") or os.path.join(HERE, "config.json")
@@ -26,6 +26,14 @@ def get(key, default=None):
         return env
     value = _cfg.get(key)
     return default if value in (None, "") else value
+
+
+def get_bool(key, default=True):
+    """An on/off setting: true/false in config.json, or 1/0, yes/no, on/off in the env var."""
+    value = get(key, default)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
 
 
 def get_list(key, default=()):
@@ -84,6 +92,15 @@ _APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.ap
 CODEX = os.path.expanduser(get("codex_bin") or (_APP_CODEX if os.path.exists(_APP_CODEX) else "codex"))
 DOC_ROOTS = [os.path.expanduser(p) for p in get_list("doc_roots", ["~/Desktop", "~/Documents"])]
 PROJECT_ROOTS = [os.path.expanduser(p) for p in get_list("project_roots", ["~/Desktop/Development", "~/dev"])]
+# Attribution: the bot's profile bio, its "working" activity and its full-size pfp link point at the source.
+# On by default; "attribution": false turns all three off.
+ATTRIBUTION = get_bool("attribution", True)
+SOURCE_URL = get("source_url", "https://github.com/prominence-chan/prominence-chan")
+SOURCE_SHORT = re.sub(r"^https?://(www\.)?", "", SOURCE_URL).rstrip("/")
+ATTRIBUTION_LINE = get("attribution_line", f"MIT · {SOURCE_SHORT}")  # appended to the profile bio
+# Upstream: where updates come from (upstream.py) and where batched improvements go (contribute.py)
+UPSTREAM_REPO = get("upstream_repo", "prominence-chan/prominence-chan")  # GitHub owner/name
+UPSTREAM_BRANCH = get("upstream_branch", "main")
 
 
 def token():

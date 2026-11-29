@@ -125,9 +125,13 @@ If you stay quiet, output exactly: SKIP
 Otherwise output only the reply text."""
 
 
+PFP_LINE = ""  # filled in once the bot's own avatar is known (after call() exists)
+
+
 def build_persona(mode):
     return (IDENTITY + "\n\n" + SAFETY + "\n\n" + STYLES[mode]
-            + f"\nIn this server you go by \"{NAMES[mode]}\"." + PERSONA_REST)
+            + f"\nIn this server you go by \"{NAMES[mode]}\"."
+            + PERSONA_REST.replace("\n\nYou glance", PFP_LINE + "\n\nYou glance", 1))
 
 
 PERSONA = build_persona(MODE)
@@ -1845,6 +1849,41 @@ _me = call("GET", "https://discord.com/api/v10/users/@me")
 if not _me:
     sys.exit("couldn't log in to Discord: check the bot token (DISCORD_TOKEN / config.json)")
 BOT_ID = _me["id"]
+
+
+def own_pfp_url(me):
+    """Full-size link to this bot's own profile picture ("" if it has none)."""
+    h = me.get("avatar")
+    if not h:
+        return ""
+    return f"https://cdn.discordapp.com/avatars/{me['id']}/{h}.{'gif' if h.startswith('a_') else 'png'}?size=4096"
+
+
+if own_pfp_url(_me):
+    PFP_LINE = ("\nIf someone asks for your profile picture / pfp in full size, just send this link "
+                f"(Discord shows it as the image): {own_pfp_url(_me)}")
+    if config.ATTRIBUTION:  # angle brackets: no second embed under the picture
+        PFP_LINE += f"\nwith this line under it, as is: source: <{config.SOURCE_URL}>"
+    PERSONA = build_persona(MODE)
+
+
+def ensure_bio():
+    """Attribution in the bot's profile bio (the application's description, max 400 characters):
+    appends config.ATTRIBUTION_LINE once, keeping whatever bio is there."""
+    if not config.ATTRIBUTION:
+        return
+    app = call("GET", "https://discord.com/api/v10/applications/@me", quiet=(401, 403)) or {}
+    desc = (app.get("description") or "").rstrip()
+    if not app or config.SOURCE_SHORT.lower() in desc.lower():
+        return
+    line = config.ATTRIBUTION_LINE
+    desc = desc[:400 - len(line) - 2].rstrip()
+    if call("PATCH", "https://discord.com/api/v10/applications/@me",
+            {"description": (desc + "\n\n" + line).strip()}) is not None:
+        print("profile bio: added the source line", flush=True)
+
+
+threading.Thread(target=ensure_bio, daemon=True).start()
 GUILD = (call("GET", f"https://discord.com/api/v10/channels/{CHANNEL}") or {}).get("guild_id")
 ME = f"https://discord.com/api/v10/guilds/{GUILD}/members/@me"
 # the server nickname for this boot's mode, so /reset (and startup) can put it back
@@ -5587,7 +5626,10 @@ def set_working(label):
         working = None
         return
     app, what = label if isinstance(label, tuple) else ("Claude Code", label)
-    working = {"type": PLAYING, "name": app, "state": f"▸ {what} · {config.WORK_WHERE}"}
+    state = f"▸ {what} · {config.WORK_WHERE}"
+    if config.ATTRIBUTION and len(state) + len(config.SOURCE_SHORT) + 3 <= 128:  # Discord's cap on state
+        state += f" · {config.SOURCE_SHORT}"
+    working = {"type": PLAYING, "name": app, "state": state}
 
 
 def doing_now():

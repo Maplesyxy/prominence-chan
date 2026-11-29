@@ -888,14 +888,17 @@ def api_failed(out):
 
 
 def wait_for_api(limit=600):
-    """Block until the Anthropic API is reachable again (up to `limit` seconds); True if it is."""
-    end = time.time() + limit
+    """Block until the endpoint claude talks to (ANTHROPIC_BASE_URL if set, else the Anthropic API) is reachable
+    again (up to `limit` seconds); True if it is. monotonic: a wall-clock jump can't end the wait early."""
+    endpoint = urllib.parse.urlsplit(os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
+    port = endpoint.port or (80 if endpoint.scheme == "http" else 443)
+    end = time.monotonic() + limit
     while True:
         try:
-            socket.create_connection(("api.anthropic.com", 443), timeout=5).close()
+            socket.create_connection((endpoint.hostname, port), timeout=5).close()
             return True
         except OSError:
-            if time.time() > end:
+            if time.monotonic() > end:
                 return False
             time.sleep(15)
 
@@ -941,6 +944,9 @@ def slash(history, command):
 BUTT_IN_CHANCE = 0.2          # imitation: how often it may jump into a conversation it isn't in
 FABLE_BUTT_IN_CHANCE = 0.05   # dry texter: passive replies are rare, only when a yes/no is funny
 ANIME_BUTT_IN_CHANCE = 0.25   # the anime-girl style is chattier
+
+
+QUIET_NUDGE = "Nobody is talking to you directly, so stay quiet."
 
 
 def engagement(new_msgs, history):
@@ -990,7 +996,7 @@ def engagement(new_msgs, history):
                         "message would be genuinely funny; otherwise stay quiet.")
             return ("Nobody is talking to you, but you can chime in if you have a fun or friendly "
                     "reaction to what they're talking about; otherwise stay quiet.")
-        return "Nobody is talking to you directly, so stay quiet."
+        return QUIET_NUDGE
     if named or replied_to_us or any("?" in (m.get("content") or "") for m in new_msgs) and recent_ours:
         return ("Someone is talking to you or about you, or continuing a conversation you're in: "
                 "reply to what's been said since your last message (the newest matters most).")
@@ -1168,6 +1174,11 @@ def gate(history, nudge, new_count=1, images=()):
 
 def _decide(history, new_msgs, earlier=""):
     nudge = engagement(new_msgs, history)
+    # nobody pinged, named or replied to it, it hasn't spoken lately and the butt-in roll failed: the answer is
+    # already "stay quiet", so don't spend a gate call finding that out
+    if (not imitating and nudge == QUIET_NUDGE and not any(forced(m) for m in new_msgs)
+            and not any(m["author"]["id"] == BOT_ID for m in history[-6:]) and not load_admin()):
+        return []
     images = images_in(new_msgs, limit=3)
     # pings and "!" always go straight to the writer; everything else is judged by the cheap
     # model first, so the expensive one only runs when a reply is actually wanted
@@ -2420,7 +2431,10 @@ hit a decision only they can make, `dm.py ask` it instead of guessing or stoppin
 make the call and mention it at the end. Most tasks need zero or one mid-way texts. \
 Before your final message, stop or wait out any background shells and monitors you started \
 (unless the owner asked for something to keep running): one finishing after you've answered wakes you again \
-and the reply can get lost.
+and the reply can get lost. Background subagents (the Agent tool, run_in_background or not) and anything \
+your shell started without detaching die when this turn's process exits, so never leave one running past your \
+final message: work that should keep going after you reply goes in a properly detached process (nohup or \
+setsid, output to a file) with a workflows.py check scheduled to look at the result.
 
 Your final message is posted to Discord as the DM reply. For plain conversation, text like \
 a person: one short line, maybe two short texts. When they asked for something to be done or \
@@ -2656,9 +2670,11 @@ def refused_by_api(out):
     return api_failed(out) and bool(re.search(r"usage polic|violat|unable to respond to this request", out, re.I))
 
 
-def setup_news(session, tools):
+def setup_news(session, tools, seed_only=False):
     """For a resumed session: its system prompt is the one from when it started (claude -p --resume keeps it), so
-    when the tool list / rules have changed since it last saw them, say so in the turn itself, once."""
+    when the tool list / rules have changed since it last saw them, say so in the turn itself, once.
+    seed_only: a fresh session already has the current setup in its system prompt, so just record it (otherwise
+    its first resumed turn gets the whole tool list again for nothing)."""
     import hashlib
     path = config.data(f"setup_seen_{session}.txt")
     digest = hashlib.sha1(tools.encode()).hexdigest()
@@ -2669,6 +2685,8 @@ def setup_news(session, tools):
         pass
     with open(path, "w") as f:
         f.write(digest)
+    if seed_only:
+        return ""
     return ("[context, not from the owner: your setup changed since this session started. This is your current tool "
             "list and rules; it replaces the one in your system prompt where they differ]\n" + tools
             + "\n[end of context]\n\n")
@@ -2689,8 +2707,16 @@ class TurnPresence:
     def __init__(self, channel, message, show, read_for=1.0):
         self.channel, self.message, self.show = channel, message, show
         self.done, self.working, self.acked = threading.Event(), False, False
-        self.started = time.time()
+        self.started = time.monotonic()
         threading.Thread(target=self._run, args=(read_for,), daemon=True).start()
+
+    def _already_acked(self):
+        """Look on Discord (and for a pending dm.py ask) before the fallback reaction: tool() only sees acks in
+        Bash commands it can read, so one made some other way would otherwise get a second reaction."""
+        if self.channel == owner_dm_channel and os.path.exists(ASK_FILE):
+            return True
+        msg = call("GET", f"https://discord.com/api/v10/channels/{self.channel}/messages/{self.message['id']}")
+        return msg is None or any(r.get("me") for r in (msg.get("reactions") or []))
 
     def _run(self, wait):
         while not self.done.wait(wait):
@@ -2699,8 +2725,9 @@ class TurnPresence:
             self.show()
             wait = 8
         while not self.done.wait(5):
-            if time.time() - self.started >= ACK_AFTER:
-                if self.working and not self.acked and self.message and random.random() < ACK_CHANCE:
+            if time.monotonic() - self.started >= ACK_AFTER:
+                if (self.working and not self.acked and self.message and random.random() < ACK_CHANCE
+                        and not self._already_acked() and not self.done.is_set()):
                     react(self.channel, self.message["id"], random.choice(ACK_EMOJI))
                 return
 
@@ -2728,9 +2755,10 @@ def owner_turn(channel, batch, retried=False, side=False):
     sid = sid or str(uuid.uuid4())
     if side and fresh:
         sid = str(uuid.uuid4())
+    tools_text, rules_text = AGENT_TOOLS.format(here=HERE), standing_rules()
     system = OWNER_SYSTEM.format(name=NAMES[OWNER_MODE], codex=CODEX, style=OWNER_STYLE[OWNER_MODE], here=HERE,
-                                 tools=AGENT_TOOLS.format(here=HERE)) \
-        + status_tool().replace("someone asks", "the owner asks") + owner_presence_text() + standing_rules()
+                                 tools=tools_text) \
+        + status_tool().replace("someone asks", "the owner asks") + owner_presence_text() + rules_text
     # texts the workflows sent since the owner's last turn aren't in this session yet
     try:
         seen = float(open(OWNER_SEEN_FILE).read().strip())
@@ -2757,8 +2785,10 @@ def owner_turn(channel, batch, retried=False, side=False):
                    "They're part of this conversation now]\n"
                    + "\n".join(f"{e['time']} owner: {e['said']}\n  you (parallel): {e['reply']}" for e in side_news)
                    + "\n[end of context]\n\n") + preface
-    if not fresh:  # a resumed session keeps the system prompt it started with: hand it the current tools once
-        preface = setup_news("owner", AGENT_TOOLS.format(here=HERE)) + preface
+    if fresh and not side:
+        setup_news("owner", tools_text + rules_text, seed_only=True)
+    elif not fresh:  # a resumed session keeps the system prompt it started with: hand it the current setup once
+        preface = setup_news("owner", tools_text + rules_text) + preface
     if side:
         preface = ("[you're a parallel copy of yourself: the main you is still busy with an earlier task, and this "
                    "message came in meanwhile and is unrelated to it. Handle just this one; don't touch what the "
@@ -2778,18 +2808,18 @@ def owner_turn(channel, batch, retried=False, side=False):
         side_procs.add(proc)
     else:
         owner_proc = proc
-        owner_job.update(text="\n\n".join(dm_text(m) for m in batch)[:1500], started=time.time(), sid=sid)
-    done, owner_started = threading.Event(), time.time()
+        owner_job.update(text="\n\n".join(dm_text(m) for m in batch)[:1500], started=time.monotonic(), sid=sid)
+    done, owner_started = threading.Event(), time.monotonic()
 
     turn = TurnPresence(channel, batch[-1], lambda: dm_typing(channel), reading_time(batch))
     errors, out = [], ""
     reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
     reader.start()
-    timed_out, last_event = threading.Event(), [time.time()]
+    timed_out, last_event = threading.Event(), [time.monotonic()]
 
     def watch():  # long scans legitimately run past 30 min: only give up once it goes quiet (or way too long)
         while not done.wait(30):
-            if time.time() - last_event[0] > OWNER_IDLE or time.time() - owner_started > OWNER_MAX:
+            if time.monotonic() - last_event[0] > OWNER_IDLE or time.monotonic() - owner_started > OWNER_MAX:
                 timed_out.set()
                 try:
                     os.killpg(proc.pid, 15)  # just this turn, not the workflow or the other agents
@@ -2802,7 +2832,7 @@ def owner_turn(channel, batch, retried=False, side=False):
         proc.stdin.write(preface + "\n\n".join(dm_text(m, images=True) for m in batch))
         proc.stdin.close()
         for line in proc.stdout:
-            last_event[0] = time.time()
+            last_event[0] = time.monotonic()
             try:
                 event = json.loads(line)
             except ValueError:
@@ -2832,13 +2862,20 @@ def owner_turn(channel, batch, retried=False, side=False):
         auth_alerted[0] = time.time()
         return "cant, my claude login expired. run `claude` in a terminal and do /login, then say it again"
     if api_failed(out) and not timed_out.is_set():
+        print(f"owner turn: {out[:160]!r}", flush=True)
+        if re.search(r"\b529\b|\boverloaded\b", out, re.I):  # the API is up but out of capacity: waiting won't help
+            if turn.working:
+                return "claude ran out of model capacity mid-turn. some actions may have already run"
+            return "claude is out of model capacity right now. try again in a bit"
+        # a tool may already have changed something: leave the failed turn in the session instead of replaying it
+        if turn.working:
+            return "my model request failed mid-turn. some actions may have already run"
         # no network (the computer just woke up, wifi dropped): wait it out and try once more
-        print(f"owner turn: {out[:100]!r}, waiting for the api", flush=True)
         if not retried and wait_for_api():
-            return owner_turn(channel, batch, retried=True)
+            return owner_turn(channel, batch, retried=True, side=side)
         return "my internet died mid-thought. say it again in a bit"
     if timed_out.is_set():
-        return f"gave up after {round((time.time() - owner_started) / 60)} min" + (f", last thing i had: {revoice(out[:1500])}" if out else "")
+        return f"gave up after {round((time.monotonic() - owner_started) / 60)} min" + (f", last thing i had: {revoice(out[:1500])}" if out else "")
     if proc.returncode == 0 and fresh and not side:
         with open(OWNER_SESSION_FILE, "w") as f:
             f.write(sid)
@@ -3127,16 +3164,19 @@ def route_owner(new):
     text = "\n".join(dm_text(m) for m in new)
     if not owner_job:
         return "queue"
-    mins = (time.time() - owner_job.get("started", time.time())) / 60
+    # pinging the bot while it's busy means "a fresh parallel instance", not "add this to what you're doing"
+    if any(re.search(rf"<@!?{BOT_ID}>", m.get("content") or "") for m in new):
+        return "new"
+    mins = (time.monotonic() - owner_job.get("started", time.monotonic())) / 60
     prompt = (f"You route messages for a personal assistant agent. It is busy (for {mins:.0f} min, currently "
               f"{(globals().get('working') or {}).get('state', 'working')}) on this request from the user:\n"
               f"<<<\n{owner_job.get('text', '')}\n>>>\n\nThe user just sent:\n<<<\n{text}\n>>>\n\n"
               "Answer with one word.\n"
-              "STEER: it's about the running task: a correction, an addition, more detail, a change of plan, "
-              "a question about how it's going, 'also do X' tied to the same work, or anything that only makes "
-              "sense with that task in mind.\n"
-              "NEW: a separate, unrelated request or chat that shouldn't wait for the running task (a quick "
-              "question about something else, a different project, a reminder, small talk).")
+              "STEER: it clearly refers to the running task: a correction, an addition, more detail or a change of "
+              "plan for that same work, or a question about how that task is going.\n"
+              "NEW: anything else: a different request, another project (even a related-sounding one), a question "
+              "about something else, a reminder, small talk, or a message whose link to the running task isn't "
+              "obvious. When unsure, answer NEW.")
     cmd = [CLAUDE, "-p", "--model", FAST_MODEL, "--tools", "", "--strict-mcp-config", "--no-session-persistence",
            "--disable-slash-commands", "--no-chrome", "--output-format", "json"]
     try:
@@ -3145,7 +3185,8 @@ def route_owner(new):
         word = (json.loads(out).get("result") or "").strip().upper()
     except (subprocess.TimeoutExpired, ValueError):
         word = ""
-    return "new" if word.startswith("NEW") else "steer"  # when unsure, the running agent sees it
+    # when unsure, a parallel agent takes it: a wrong steer derails the running task, a wrong fork costs little
+    return "steer" if word.startswith("STEER") else "new"
 
 
 def steer_or_fork(ch, new):
@@ -3689,7 +3730,9 @@ def restart_watcher():
             continue
         with dm_lock:
             busy = bool(dm_busy or dm_pending)
-        if busy or owner_proc or workflow_proc or workflow_wrapup or server_proc or guest_running or os.path.exists(ASK_FILE):
+        # side_procs: parallel owner/server agents still working would otherwise be cut off mid-reply
+        if (busy or owner_proc or any(p.poll() is None for p in list(side_procs))
+                or workflow_proc or workflow_wrapup or server_proc or guest_running or os.path.exists(ASK_FILE)):
             continue
         try:
             with open(RESTART_FILE) as f:
@@ -4113,8 +4156,9 @@ def server_turn(m, history, channel=None, key=None):
         fresh, sid = not sid, sid or str(uuid.uuid4())
         channel = channel or CHANNEL
         where = "#" + channel_name(channel)
+        tools_text, rules_text = AGENT_TOOLS.format(here=HERE), standing_rules()
         system = SERVER_SYSTEM.format(name=NAMES[MODE], style=OWNER_STYLE[MODE], where=where,
-                                      tools=AGENT_TOOLS.format(here=HERE)) + MEMO_RULE + standing_rules() \
+                                      tools=tools_text) + MEMO_RULE + rules_text \
             + (("\n\n" + PARTNER_PROTOCOL.strip()) if globals().get("partner_place") and partner_place(channel) else "")
         context = [h for h in history if int(h["id"]) < int(m["id"]) and not hidden(h)][-25:]
         note_file = config.data("next_server_note.txt")  # a one-time note from the owner for the next task
@@ -4130,8 +4174,10 @@ def server_turn(m, history, channel=None, key=None):
                                           if not is_image(a))
                   + "".join(f"\n[image, saved at {f}: open it with the Read tool to see it]"
                             for f in images_in([m])))
-        if not fresh:  # resumed: its system prompt is from when it started
-            prompt = setup_news("server", AGENT_TOOLS.format(here=HERE)) + prompt
+        if fresh and not side:
+            setup_news("server", tools_text + rules_text, seed_only=True)
+        elif not fresh:  # resumed: its system prompt is from when it started
+            prompt = setup_news("server", tools_text + rules_text) + prompt
         cmd = [CLAUDE, "-p", "--model", MODEL, "--effort", "medium",
                "--permission-mode", "bypassPermissions", "--append-system-prompt", system, "--chrome",
                "--output-format", "stream-json", "--verbose",
@@ -4533,6 +4579,17 @@ def _guest_turn(m, history, channel, waited=False, key=None, resume=None):
         guest_runs["times"].append(now)
         guest_runs["last"][m["author"]["id"]] = now
     code = GUEST_CODE.get(channel)
+    # when the disk is low enough that the disk watch starts warning, turn down new work-mode tasks from everyone
+    # but the owner instead of filling it further
+    if code and m["author"]["id"] != ADMIN_ID and not resume:
+        try:
+            free_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
+        except OSError:
+            free_gb = DISK_LEVELS[0]
+        if free_gb < DISK_LEVELS[0]:
+            post_general(f"cant rn, the disk is almost full ({free_gb:.0f}gb left). not starting anything until "
+                         "it's cleared", m, post_to)
+            return
     system = GUEST_SYSTEM.format(name=NAMES[MODE], channel=channel_name(channel), who=who)
     if code:
         system = system.replace("you can search and read the web (WebSearch, WebFetch) and nothing else: \
@@ -5740,8 +5797,14 @@ while True:
     # general replies: at most one check every REPLY_EVERY seconds, only if there's something new;
     # pings and "!" skip the wait. monotonic: a wall-clock jump once froze replies for hours
     urgent = any(forced(m) for m in pending_chat)
+    # someone saying its name or replying to it also skips the wait (the gate still decides whether to answer):
+    # with the throttle alone, a "hi <name>" could sit for the full REPLY_EVERY before it was even looked at
+    addressed = urgent or any(
+        any(n in (m.get("content") or "").lower() for n in NAME_WORDS)
+        or (m.get("referenced_message") or {}).get("author", {}).get("id") == BOT_ID
+        for m in pending_chat)
     if (not logged_in or not pending_chat
-            or (not urgent and time.monotonic() - last_reply_at < REPLY_EVERY)):
+            or (not addressed and time.monotonic() - last_reply_at < REPLY_EVERY)):
         continue
     # a reply is coming for sure: after a moment to "read" it, show "is typing…" while the model writes
     reading = typing_after(reading_time(pending_chat), typing) if urgent else None

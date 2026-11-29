@@ -12,6 +12,8 @@ systemd timer every hour or so: the checks before any model wakes cost nothing. 
   contribute.py init [--since YYYY-MM-DD]
                                    start tracking from now (or from the oldest selfupdate snapshot after that
                                    date, so the first batch covers what changed since then)
+  contribute.py send               push the batch waiting from --dry-run or review mode, open its issue + PR
+  contribute.py discard            drop the waiting batch (its changes won't be offered again)
   contribute.py status             last batch, baseline, pending changelog entries
 
 What leaves the machine: only the clone's diff, after leakcheck.py passes on it and on the issue/PR text
@@ -22,7 +24,8 @@ With push access to upstream the branch goes there; otherwise to a fork on that 
 Settings (config.json): contrib_every_hours (20), contrib_owner_quiet_hours (4), contrib_quiet_minutes
 (90: no agent activity for this long), contrib_busy_patterns (extra process regexes that mean "busy"),
 contrib_busy_check (a shell command: exit 0 = idle), contrib_model (default claude_model),
-contrib_coauthors (["Name <email>", ...]), gh_config_dir (which gh login to use), leak_patterns_file.
+contrib_coauthors (["Name <email>", ...]), contrib_review (false: true = commit, DM the owner and wait for
+`send`), gh_config_dir (which gh login to use), leak_patterns_file.
 """
 import glob, json, os, re, shutil, subprocess, sys, time
 
@@ -43,6 +46,7 @@ OWNER_QUIET_H = float(config.get("contrib_owner_quiet_hours", 4))
 QUIET_MIN = float(config.get("contrib_quiet_minutes", 90))
 BUSY = [r"\bclaude\b.*\s-p\b", r"\bcodex\b.*\bexec\b"] + config.get_list("contrib_busy_patterns")
 PROMINENCE = "prominence-chan <351247386+prominence-chan@users.noreply.github.com>"
+REVIEW = config.get_bool("contrib_review", False)  # true: DM the owner and wait for `send` instead of sending
 ME = os.getpid()
 
 
@@ -150,6 +154,8 @@ def preflight(force=False):
     now = time.time()
     if "since" not in st:
         return "not set up yet (contribute.py init)"
+    if st.get("pending"):
+        return f"a batch is waiting: {st['pending']['branch']} (contribute.py send / discard)"
     if not force:
         if now - st.get("last_batch", 0) < EVERY_H * 3600:
             return f"last batch {(now - st.get('last_batch', 0)) / 3600:.1f}h ago"
@@ -272,22 +278,56 @@ def batch(dry_run=False):
     hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD") + leakcheck.check_text(msg, "commit message", CLONE)
     if hits:
         raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
+    st = load_state()
+    st["pending"] = {"branch": branch, "title": title, "body": body, "items": len(res["items"]), "started": time.time()}
+    save_state(st)
     if dry_run:
-        return None, f"dry run: committed on {branch} in {CLONE}, nothing pushed"
-    repo = config.UPSTREAM_REPO
+        return None, f"dry run: committed on {branch} in {CLONE}, nothing pushed (contribute.py send pushes it)"
+    if REVIEW:
+        upstream.dm_owner(f"today's self-improvement batch is ready for a look before it goes public: {title} "
+                          f"({len(res['items'])} change{'s' if len(res['items']) != 1 else ''}), commit on {branch} in "
+                          f"{CLONE}. say send it, or `python3 {os.path.join(HERE, 'contribute.py')} send` "
+                          "(discard drops it)", source="contribute")
+        return None, f"waiting for review on {branch}"
+    return send(), f"{len(res['items'])} change(s)"
+
+
+def send():
+    """Push the pending batch commit (leak-checked again) and open its issue and PR."""
+    st = load_state()
+    p = st.get("pending")
+    if not p:
+        raise RuntimeError("no pending batch")
+    run(["git", "checkout", "--quiet", p["branch"]], cwd=CLONE)
+    base = run(["git", "merge-base", "origin/" + upstream.BRANCH, "HEAD"], cwd=CLONE)
+    msg = run(["git", "log", "-1", "--format=%B"], cwd=CLONE)
+    hits = (leakcheck.check_diff(CLONE, f"{base}..HEAD") + leakcheck.check_text(msg, "commit message", CLONE)
+            + leakcheck.check_text(p["title"] + "\n" + p["body"], "issue/PR text", CLONE))
+    if hits:
+        raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
+    login, repo, branch = gh_login(), config.UPSTREAM_REPO, p["branch"]
     can_push = run(["gh", "api", f"repos/{repo}", "--jq", ".permissions.push"], check=False) == "true"
     target, head = repo, branch
     if not can_push:
         run(["gh", "repo", "fork", repo, "--clone=false"], check=False)
         target, head = f"{login}/{repo.split('/')[1]}", f"{login}:{branch}"
-    issue = run(["gh", "issue", "create", "-R", repo, "--title", f"self-improvement batch: {title}",
-                 "--body", body])
+    issue = run(["gh", "issue", "create", "-R", repo, "--title", f"self-improvement batch: {p['title']}",
+                 "--body", p["body"]])
     num = issue.rstrip("/").rsplit("/", 1)[-1]
     run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "push", "--quiet",
          f"https://github.com/{target}.git", f"HEAD:refs/heads/{branch}"], cwd=CLONE, timeout=600)
-    pr = run(["gh", "pr", "create", "-R", repo, "--base", upstream.BRANCH, "--head", head, "--title", title,
-              "--body", body + f"\n\nCloses #{num}"])
-    return (issue, pr), f"{len(res['items'])} change(s)"
+    pr = run(["gh", "pr", "create", "-R", repo, "--base", upstream.BRANCH, "--head", head, "--title", p["title"],
+              "--body", p["body"] + f"\n\nCloses #{num}"])
+    finish(st, f"sent: {pr}")
+    return issue, pr
+
+
+def finish(st, result):
+    """The batch is done with (sent, discarded or empty): the next one starts from the code as it is now."""
+    set_baseline()
+    st.pop("pending", None)
+    st["since"], st["last_result"] = time.time(), result
+    save_state(st)
 
 
 class LeakError(Exception):
@@ -348,10 +388,8 @@ def main(argv):
             save_state(st)
             print("batch failed:", e)
             return 1
+        st = load_state()
         st["last_batch"], st["last_result"] = started, what
-        if "--dry-run" not in argv:
-            set_baseline()
-            st["since"] = started
         save_state(st)
         if links:
             issue, pr = links
@@ -359,7 +397,25 @@ def main(argv):
                               source="contribute")
             print(pr)
         else:
+            if what.startswith("nothing"):
+                finish(st, what)
             print(what)
+        return 0
+    if cmd == "send":
+        try:
+            issue, pr = send()
+        except LeakError as e:
+            print("leak check failed, nothing pushed:\n" + str(e))
+            return 1
+        print(pr, "\nissue:", issue)
+        return 0
+    if cmd == "discard":
+        st = load_state()
+        if not st.get("pending"):
+            print("no pending batch")
+            return 1
+        finish(st, "discarded " + st["pending"]["branch"])
+        print("dropped; the next batch starts from now")
         return 0
     print(__doc__)
     return 1

@@ -163,7 +163,8 @@ request from your GitHub account (via a fork, which it creates).
    leak check already catches tokens, keys, emails, Discord ids, IPs, home paths and everything in
    `config.json`.
 3. `python3 contribute.py init`, then `python3 contribute.py run --force --dry-run` once and look at the
-   commit it leaves in `contrib/repo` (in the data dir).
+   commit it leaves in `contrib/repo` (in the data dir); `contribute.py send` publishes it, `discard` drops it.
+   Set `"contrib_review": true` to always get that look first (the bot DMs you when a batch is ready).
 4. Schedule `contribute.py run` hourly (`com.example.prominence-chan.contribute.plist`,
    `prominence-chan-contribute.timer`, or cron). It exits right away unless a batch is due.
 

@@ -49,6 +49,7 @@
   "contrib_busy_check": "",
   "contrib_model": "",
   "contrib_coauthors": [],
+  "contrib_review": false,
   "gh_config_dir": "",
   "leak_patterns_file": ""
 }

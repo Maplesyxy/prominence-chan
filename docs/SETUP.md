@@ -78,6 +78,7 @@ Run it as a service (launchd / systemd templates in `deploy/`): see [SETUP.md](.
 | `contrib_every_hours`, `contrib_owner_quiet_hours`, `contrib_quiet_minutes` | how often, and how idle things must be, before `contribute.py` runs a batch |
 | `contrib_busy_patterns`, `contrib_busy_check` | extra "something's running" checks: process regexes, or a shell command (exit 0 = idle) |
 | `contrib_model`, `contrib_coauthors` | model for porting a batch; extra `Name <email>` co-authors |
+| `contrib_review` | `true`: commit the batch and DM the owner, push only after `contribute.py send` |
 | `gh_config_dir` | which `gh` login `contribute.py` uses |
 | `leak_patterns_file` | regexes that must never be published (default `leak_patterns.txt` in the data dir) |
 

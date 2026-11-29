@@ -16,8 +16,10 @@ systemd timer every hour or so: the checks before any model wakes cost nothing. 
   contribute.py discard            drop the waiting batch (its changes won't be offered again)
   contribute.py status             last batch, baseline, pending changelog entries
 
-What leaves the machine: only the clone's diff, after leakcheck.py passes on it and on the issue/PR text
-(any hit aborts the batch and the owner gets a DM instead). Commits carry Co-authored-by trailers for
+What leaves the machine: only the clone's diff, after leakcheck.py passes on it and on the issue/PR text.
+A hit doesn't sink the batch: an agent pass rewrites flagged lines that aren't essential and drops the
+changes that need them, files still flagged after that are reverted, and the rest ships (the commit
+message is built from the already-checked PR text and trailers). Commits carry Co-authored-by trailers for
 prominence-chan and for the GitHub account this install runs as ("contrib_coauthors" adds more).
 With push access to upstream the branch goes there; otherwise to a fork on that account (made if needed).
 
@@ -247,27 +249,24 @@ def batch(dry_run=False):
     run(["git", "clean", "-fdq"], cwd=CLONE)
     prompt = PROMPT.format(result=result, entries="\n".join(entries), diff=diff[:70000] or "(no code diff)",
                            diff_path=diff_path)
-    tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(python3 -m py_compile:*)", "Bash(python3 -m pyflakes:*)",
-             "Bash(git diff:*)", "Bash(git status:*)"]
-    r = subprocess.run([config.CLAUDE, "-p", "--model", config.get("contrib_model") or config.CLAUDE_MODEL,
-                        "--permission-mode", "acceptEdits", "--allowedTools", *tools, "--add-dir", WORK,
-                        "--output-format", "text"], input=prompt, cwd=CLONE, capture_output=True, text=True,
-                       timeout=45 * 60, env=env())
+    r = agent(prompt)
     try:
         res = json.load(open(result))
     except (OSError, ValueError):
         raise RuntimeError("the porting agent didn't write its result: " + (r.stdout or r.stderr)[-300:])
+    if not res.get("items") or not run(["git", "status", "--porcelain"], cwd=CLONE):
+        return None, "nothing in this batch was worth porting"
+    res, dropped = scrub(res, result)
     changed = run(["git", "status", "--porcelain"], cwd=CLONE)
     if not res.get("items") or not changed:
-        return None, "nothing in this batch was worth porting"
+        return None, "nothing in this batch was worth porting" + (" once the leaky parts were dropped" if dropped else "")
     for f in re.findall(r"^\s*\S+\s+(\S+\.py)$", changed, re.M):
         subprocess.run([sys.executable, "-m", "py_compile", os.path.join(CLONE, f)], check=True)
     title = res["title"].strip()[:80] or "self-improvement batch"
     body = body_text(res, len(entries))
     hits = leakcheck.check_diff(CLONE) + leakcheck.check_text(title + "\n" + body, "issue/PR text", CLONE)
-    if hits:
-        report = "\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15])
-        raise LeakError(report)
+    if hits:  # scrub() leaves nothing that trips the check, so this is only a last guard
+        raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
     login = gh_login()
     trailers = "\n".join("Co-authored-by: " + c for c in coauthors(login))
     msg = f"{title}\n\n" + "\n".join(f"- {i['title']}" for i in res["items"]) + "\n\n" + trailers
@@ -276,7 +275,7 @@ def batch(dry_run=False):
     email = config.get("git_email") or f"{uid + '+' if uid else ''}{login}@users.noreply.github.com"
     run(["git", "add", "-A"], cwd=CLONE)
     run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "--quiet", "-m", msg], cwd=CLONE)
-    hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD") + leakcheck.check_text(without_trailers(msg), "commit message", CLONE)
+    hits = leakcheck.check_diff(CLONE, "FETCH_HEAD..HEAD")
     if hits:
         raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
     st = load_state()
@@ -301,8 +300,7 @@ def send():
         raise RuntimeError("no pending batch")
     run(["git", "checkout", "--quiet", p["branch"]], cwd=CLONE)
     base = run(["git", "merge-base", "origin/" + upstream.BRANCH, "HEAD"], cwd=CLONE)
-    msg = run(["git", "log", "-1", "--format=%B"], cwd=CLONE)
-    hits = (leakcheck.check_diff(CLONE, f"{base}..HEAD") + leakcheck.check_text(without_trailers(msg), "commit message", CLONE)
+    hits = (leakcheck.check_diff(CLONE, f"{base}..HEAD")
             + leakcheck.check_text(p["title"] + "\n" + p["body"], "issue/PR text", CLONE))
     if hits:
         raise LeakError("\n".join(f"{w}: {what}: {s[:100]}" for w, what, s in hits[:15]))
@@ -335,9 +333,61 @@ class LeakError(Exception):
     pass
 
 
-def without_trailers(msg):
-    """The commit message minus its Co-authored-by lines (configured on purpose, so not leaks)."""
-    return "\n".join(l for l in msg.splitlines() if not l.lower().startswith("co-authored-by:"))
+def agent(prompt):
+    """One agent run in the clone, allowed to edit files there and to revert or remove them."""
+    tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(python3 -m py_compile:*)", "Bash(python3 -m pyflakes:*)",
+             "Bash(git diff:*)", "Bash(git status:*)", "Bash(git checkout:*)", "Bash(git rm:*)"]
+    return subprocess.run([config.CLAUDE, "-p", "--model", config.get("contrib_model") or config.CLAUDE_MODEL,
+                           "--permission-mode", "acceptEdits", "--allowedTools", *tools, "--add-dir", WORK,
+                           "--output-format", "text"], input=prompt, cwd=CLONE, capture_output=True, text=True,
+                          timeout=45 * 60, env=env())
+
+
+SCRUB_PROMPT = """The changes in this repo (a public repo; see `git status` / `git diff HEAD`) are about to be \
+published, but a leak check flagged these lines:
+
+{hits}
+
+For each flagged line decide whether it is an integral part of its change. If it isn't (an example value, a \
+comment, a stray name, a hardcoded path or id), rewrite or remove just that line so it's generic, using a config \
+setting or "the owner" where needed. If the change can't work or make sense without it, drop that whole change: \
+`git checkout HEAD -- <file>` for edited files, delete new files, or undo just those hunks by hand. Don't touch \
+anything else. Check every .py file you edit with `python3 -m py_compile <file>` and `python3 -m pyflakes <file>`.
+
+Then rewrite {result} so it only lists the changes still here, with no flagged text in any title or why \
+(same JSON shape: {{"title": ..., "items": [{{"title": ..., "why": ...}}]}}). Current content:
+{res}"""
+
+
+def scrub(res, result):
+    """Leak hits don't sink the batch: an agent pass generalizes lines that aren't essential and drops the changes
+    that depend on them; anything still flagged after that is reverted file by file. -> (res, dropped anything)"""
+    hits = leakcheck.check_diff(CLONE) + leakcheck.check_text(
+        (res.get("title") or "") + "\n" + body_text(res, 0), "issue/PR text", CLONE)
+    if not hits:
+        return res, False
+    agent(SCRUB_PROMPT.format(hits="\n".join(f"{w}: {what}: {s[:160]}" for w, what, s in hits[:40]),
+                              result=result, res=json.dumps(res, indent=1)))
+    try:
+        res = json.load(open(result))
+    except (OSError, ValueError):
+        pass
+    for f, *_ in leakcheck.check_diff(CLONE):  # still flagged: revert those files outright
+        if f in ("?", "/dev/null"):
+            continue
+        if subprocess.run(["git", "cat-file", "-e", f"HEAD:{f}"], cwd=CLONE, capture_output=True).returncode == 0:
+            run(["git", "checkout", "HEAD", "--", f], cwd=CLONE, check=False)
+        else:
+            run(["git", "rm", "-rfq", "--cached", "--ignore-unmatch", f], cwd=CLONE, check=False)
+            try:
+                os.remove(os.path.join(CLONE, f))
+            except OSError:
+                pass
+    res["items"] = [i for i in res.get("items", [])
+                    if not leakcheck.check_text(i.get("title", "") + "\n" + i.get("why", ""), "item", CLONE)]
+    if leakcheck.check_text(res.get("title") or "", "title", CLONE):
+        res["title"] = "self-improvement batch"
+    return res, True
 
 
 def main(argv):

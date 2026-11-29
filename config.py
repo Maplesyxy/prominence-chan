@@ -116,6 +116,20 @@ def attribution_line():
         return ATTRIBUTION_LINE
 
 
+# Scheduled workflows (pulse.py, preflight.py): which model a run gets, the cheap gates in front of it, and when
+# a non-urgent text waits for the morning
+WORKFLOW_TIERS = get_dict("workflow_tiers")      # "low"/"mid"/"high" -> {"model", "effort", "turns", "reserve"} overrides
+WORKFLOW_DEFAULT_TIER = get("workflow_default_tier", "mid")
+WORKFLOW_HIGH_IDS = get_list("workflow_high_ids", ["self-improve", "gap-fix", "disk-clean"])  # id prefixes run high
+WORKFLOW_TRIAGE = get_bool("workflow_triage", True)  # the fast model may skip a routine run it sees nothing new for
+WORKFLOW_BATCH = get_bool("workflow_batch", True)    # routine workflows due together share one agent run
+NIGHT_HOURS = get_list("night_hours", ["1", "8"])    # [start, end) local hours; [] = texts never wait
+TOPIC_SUPPRESSION = get_bool("topic_suppression", True)  # a topic the owner waves off is muted 1d -> 7d -> 30d
+AUTO_MEMORY = get_bool("auto_memory", True)          # save durable facts from quiet DM conversations as notes
+WEEKLY_REVIEW = get_bool("weekly_review", True)      # Sunday note on which proactive texts landed
+PREFLIGHT_INPUTS = get_dict("preflight_inputs")      # name -> shell commands, for `preflight.py inputs <name>`
+PREFLIGHT_SOON_TAGS = get_list("preflight_soon_tags", ["exam", "deadline"])  # context note tags `soon` reads
+
 # Upstream: where updates come from (upstream.py) and where batched improvements go (contribute.py)
 UPSTREAM_REPO = get("upstream_repo", "prominence-chan/prominence-chan")  # GitHub owner/name
 UPSTREAM_BRANCH = get("upstream_branch", "main")

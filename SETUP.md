@@ -185,6 +185,9 @@ request from your GitHub account (via a fork, which it creates).
 - `passive_channel_ids`: other servers' chats it hangs out in.
 - `partner_agent`: a shared channel with another team's AI agent.
 - `doc_roots`, `project_roots`: folders the owner agent indexes for its memory (`context.py`).
+- Scheduled workflows: give recurring checks a zero-LLM `--preflight` so most runs never wake a model, and tune
+  the model tiers, quiet hours and background upkeep (`workflow_*`, `night_hours`, `auto_memory`,
+  `weekly_review`); see "Scheduled workflows and their gates" in [docs/SETUP.md](docs/SETUP.md).
 - `tools/`: small extras the agent can use.
 - Your own scripts and notes go in `local/` (git-ignored, never touched by updates).
 

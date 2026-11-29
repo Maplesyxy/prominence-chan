@@ -16,6 +16,7 @@ config.require("owner_id", "main_channel_id")
 import workflows as wf  # noqa: E402  scheduled workflows + the log of what's been sent to the owner
 import context as memory  # noqa: E402  the search index: here, the server's older chat
 import promises  # noqa: E402  "i'll do X later" in texts to the owner -> a one-off follow-up workflow
+import pulse  # noqa: E402  preflight/triage/tier/budget/usage/agenda/suppression bookkeeping for workflows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 import fcntl  # noqa: E402
@@ -2492,7 +2493,11 @@ fresh agent like you that does the task and texts the owner only if something is
 it when they ask to be reminded or for something to be kept an eye on. Write the task for your \
 future self (what to check, what would be worth telling them), not the exact words to send; when \
 things can change, prefer one recurring check that looks it up fresh over many hard-coded \
-one-offs, and check `list` first so reminders don't overlap. `told` shows what's already been sent.
+one-offs, and check `list` first so reminders don't overlap. `told` shows what's already been sent, \
+`usage` what the runs cost. Every recurring check needs a zero-LLM `--preflight` (ready-made ones in \
+preflight.py: `unchanged`, `inputs`, `soon`) unless it can't be expressed without a model, so a run with \
+nothing new never wakes one; `--tier low` for a simple lookup. To follow up when something finishes, don't \
+poll it with `--every`: `add ... --event`, and have whatever finishes run `workflows.py trigger <id>`.
 - dm.py: `say "<text>"` texts the owner right away while you keep working; `ask "<question>"` texts a \
 question and waits for their answer; `recent` shows your DM with them; `react <emoji>` reacts to their \
 newest message; `file <path> ["<text>"]` sends a file (a big video is shrunk to fit). Acknowledging a \
@@ -3456,82 +3461,385 @@ def run_workflow(w):
         workflow_wrapup = False
 
 
-def _run_workflow(w):
-    """One run of a workflow: a fresh full-access agent; its reply (minus the NOTE line) is texted
-    to the owner unless it's SKIP."""
-    global workflow_proc
-    now = time.time()
-    late = now - w["next_run"]
-    sent_lately = wf.told(7)
-    message = (
-        f"Workflow `{w['id']}`: \"{w['name']}\" ({wf.describe(w['schedule'])}), run #{w.get('runs', 0) + 1}.\n"
-        f"Now: {wf.fmt(now)}. Scheduled for {wf.fmt(w['next_run'])}"
-        + (f" (running {wf.human(late - late % 60)} late; the bot was down)" if late > 600 else "") + ".\n\n"
-        f"Task:\n{w['task']}\n\n"
-        f"This workflow's memo: {w.get('state') or '(none)'}\n"
-        "Notes from its last runs (oldest first):\n"
-        + ("\n".join(f"  {wf.fmt(h['time'])} {'(texted)' if h['sent'] else '(quiet)'} {h.get('note') or ''}"
-                     for h in w.get("history", [])) or "  (first run)") + "\n\n"
-        "Texted to the owner outside direct replies in the last 7 days (all workflows, newest last):\n"
-        + ("\n".join(f"  {wf.fmt(e['time'])} ({e['source']}): {' '.join(e['text'].split())[:400]}"
-                     for e in sent_lately[-30:]) or "  (nothing)") + "\n\n"
-        f"Your recent DM conversation with the owner (newest last):\n{owner_dm_history()}\n"
-        + dm_handoff_text())
-    system = WORKFLOW_SYSTEM.format(name=NAMES[OWNER_MODE], style=OWNER_STYLE[OWNER_MODE],
-                                    tools=AGENT_TOOLS.format(here=HERE)) + owner_presence_text() + standing_rules()
-    # stream-json: a run that waits on background agents/shells gets woken several times and plain -p printed
-    # every one of those interim answers, which all got texted ("8 of 25", "15 of 25"...); only the last
-    # result is the run's answer
-    cmd = [CLAUDE, "-p", "--model", MODEL, "--effort", "medium",
-           "--permission-mode", "bypassPermissions", "--append-system-prompt", system,
-           "--output-format", "stream-json", "--verbose", "--session-id", str(uuid.uuid4())]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd=os.path.expanduser("~"), start_new_session=True,
-                            env={**os.environ, **GIT_ID, "PROMINENCE_SOURCE": f"workflow {w['id']}"})
-    workflow_proc = proc
+def wf_set(wid, **fields):
+    """Set (or with None, drop) fields on a stored workflow."""
+    with wf.store() as data:
+        w = data["workflows"].get(wid)
+        if not w:
+            return
+        for k, v in fields.items():
+            if v is None:
+                w.pop(k, None)
+            else:
+                w[k] = v
+
+
+def wf_preflight(w):
+    """The workflow's zero-LLM preflight. (skip, text for the model, raw output). Exit 10 = quiet skip unless the
+    skip guard forces a real run; a crash, timeout or any other exit runs the model (fail open)."""
+    if not w.get("preflight"):
+        return False, "", ""
+    env = {**os.environ, "PREFLIGHT_WID": w["id"], "PREFLIGHT_LAST_REAL": str(pulse.last_real_run(w))}
     try:
-        out, err = proc.communicate(message, timeout=w.get("timeout") or WORKFLOW_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, 15)
-        out, err = proc.communicate()
-        out = ""
-        err = "timed out"
+        pf = subprocess.run(["/bin/sh", "-c", w["preflight"]], capture_output=True, text=True,
+                            timeout=w.get("preflight_timeout") or 30, cwd=HERE, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"\nPreflight check failed: {e!r}\n", ""
+    out = (pf.stdout or pf.stderr or "").strip()
+    if pf.returncode == 10:
+        force = pulse.must_force(w)
+        if not force:
+            return True, "", out
+        return False, (f"\nPreflight said nothing to do (exit 10), but this is a forced full run ({force}) so a "
+                       f"buggy check can't hide things:\n{out[:3000]}\n"), out
+    return False, (f"\nPreflight check (exit {pf.returncode}):\n{out[:6000]}\n" if out else ""), out
+
+
+def owner_last_active():
+    """When the owner last talked to the bot (the owner agent's last turn)."""
+    try:
+        return float(open(OWNER_SEEN_FILE).read().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def owner_status():
+    try:
+        return json.load(open(OWNER_PRESENCE_FILE)).get("status")
+    except (OSError, ValueError):
+        return None
+
+
+def triage_workflow(w, pf_note, forced):
+    """A cheap model look before an expensive run: None (not eligible / no answer) or the parsed verdict.
+    A forced run (skip guard, forced hour) can still get a tier/focus from it but is never skipped."""
+    if not WORKFLOW_TRIAGE or not pulse.triage_eligible(w):
+        return None
+    hist = "\n".join(f"  {wf.fmt(h['time'])} {'(texted)' if h['sent'] else '(quiet)'} {(h.get('note') or '')[:300]}"
+                     for h in w.get("history", [])[-4:]) or "  (none)"
+    told = "\n".join(f"  {wf.fmt(e['time'])} ({e['source']}): {' '.join(e['text'].split())[:160]}"
+                     for e in wf.told(4)[-8:]) or "  (nothing)"
+    try:
+        dms = owner_dm_history(8)
+    except Exception:
+        dms = "(unavailable)"
+    prompt = pulse.TRIAGE_PROMPT.format(
+        wid=w["id"], sched=wf.describe(w["schedule"]), n=w.get("runs", 0) + 1, now=wf.fmt(time.time()),
+        task=w["task"][:1500], memo=(w.get("state") or "(none)")[:2500], hist=hist,
+        preflight=("Preflight output:" + pf_note[:3000] + "\n") if pf_note else "",
+        suppress=pulse.suppress_text(), principles=pulse.principles_text(), told=told, dms=dms[-2500:])
+    text, usage = pulse.cheap(prompt, timeout=90, prefer="haiku")  # it sees the owner's DMs: same model as routing
+    verdict = pulse.parse_triage(text)
+    pulse.log_usage(w["id"], "triage", usage=usage, model=usage.get("model"),
+                    note=(verdict or {}).get("why", "") or "(no verdict)")
+    if verdict and forced:
+        verdict["run"] = True
+    return verdict
+
+
+def prepare_workflow(w, early=False):
+    """Gate one due workflow before any expensive model: preflight, then triage. Records skips (unless `early`: a
+    workflow pulled forward into a batch is left for its own time instead). None if it shouldn't run now, else
+    what the run needs."""
+    skip, pf_note, pf_out = wf_preflight(w)
+    if skip:
+        if not early:
+            note = f"(preflight skip) {pf_out[:200]}".strip()
+            wf.finish(w["id"], note, False, skip=True)
+            pulse.log_usage(w["id"], "preflight-skip", note=pf_out[:200])
+            print(f"workflow {w['id']}: quiet (preflight) | {note[:100]}", flush=True)
+        return None
+    forced = "forced full run" in pf_note or "last real run over" in pf_note or "is a forced full run" in pf_note
+    tier = pulse.max_tier(pulse.base_tier(w), w.get("tier_bump"))
+    verdict = triage_workflow(w, pf_note, forced)
+    focus = ""
+    if verdict and not verdict["run"]:
+        if not early:
+            note = f"(triage skip) {verdict['why']}"
+            wf.finish(w["id"], note, False, skip=True)
+            pulse.log_usage(w["id"], "triage-skip", note=verdict["why"])
+            print(f"workflow {w['id']}: quiet (triage) | {verdict['why'][:100]}", flush=True)
+        return None
+    if verdict:
+        focus = verdict.get("focus") or ""
+        if verdict.get("tier") and not w.get("tier"):  # an explicit tier on the workflow wins
+            tier = pulse.max_tier(verdict["tier"], w.get("tier_bump"))
+    return {"w": w, "pf_note": pf_note, "tier": tier, "focus": focus, "early": early}
+
+
+AGENT_TOOLS_LITE = """Your own tools (run `python3 {here}/<script>` with no arguments for full usage):
+- context.py: long-term memory + search (`search`/`get`/`notes`; save durable facts with `note "<text>" --tags a,b \
+[--expires YYYY-MM-DD]`).
+- workflows.py: scheduled checks (`list`/`show`/`state`/`told`/`rm`/`add`); check `list` first so nothing overlaps.
+- dm.py: `recent`.
+If this run needs a tool or connector you don't have here, say so in the NOTE with `NEEDS: mid` and the next run \
+gets more."""
+WORKFLOW_EXTRA = """
+
+Bookkeeping lines (never sent; put them after the text, one per line, like NOTE):
+- `TOPIC: <snake_case>` whenever you text: a stable key for what it's about (dentist_appt, rent_due), so the \
+bot can tell when the owner waves a topic off and mute it for a while.
+- `URGENT: yes` when it's time-critical within a few hours (an appointment this morning, due tonight and not done). \
+Otherwise a text drafted while the owner is asleep waits until they're around.
+- `FOLLOWUP: {"key": "<intent>", "question": "<what to check>", "check_at": "YYYY-MM-DD HH:MM", "expires_at": \
+"YYYY-MM-DD HH:MM"}` only when a later check could change what the owner does (something still not done the \
+evening before it's due). The bot schedules it as a one-off (same key updates it; at least 30 min ahead, within 30 \
+days, a few at most), so you don't need a recurring poll for it.
+- In this workflow's memo, keep dated open items as their own lines, `DUE: YYYY-MM-DD HH:MM <what>`, `CHECK: \
+YYYY-MM-DD HH:MM <what>` or `EXAM: YYYY-MM-DD HH:MM <what>`: the zero-LLM preflight reads them to decide when it \
+has to wake you, so routine runs with nothing new can skip the model entirely.
+- If you ran out of capability for this run (weak model, missing tool), add `NEEDS: high` (or mid) to the NOTE and \
+the next run escalates."""
+WORKFLOW_TRIAGE, WORKFLOW_BATCH = config.WORKFLOW_TRIAGE, config.WORKFLOW_BATCH  # see config.py
+held_since = {}  # workflow id -> when it was first held back for a busy owner chat
+WORKFLOW_HOLD_MAX = 10 * 60
+
+
+def owner_chat_busy():
+    return bool(owner_job) or any(c == owner_dm_channel for c in list(dm_busy) + list(dm_pending))
+
+
+def workflow_cmd(tier, system, effort, sid, strict_mcp=False):
+    cmd = [CLAUDE, "-p", "--model", pulse.TIERS[tier]["model"], "--effort", effort,
+           "--permission-mode", "bypassPermissions", "--append-system-prompt", system,
+           "--output-format", "stream-json", "--verbose", "--session-id", sid, "--settings", STEER_SETTINGS]
+    if strict_mcp:
+        cmd.append("--strict-mcp-config")
+    return cmd
+
+
+def run_budgeted(cmd, message, timeout, tier, env, label):
+    """Run a workflow agent with a time and turn budget. When the finishing reserve starts, a wrap-up notice goes
+    in through steer_hook.py; at the hard limit it's killed and whatever result it produced is kept.
+    Returns (stdout lines, stderr, returncode, killed reason or "", model turns)."""
+    global workflow_proc
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=os.path.expanduser("~"), start_new_session=True, env=env)
+    workflow_proc = proc
+    lines, errs, turns = [], [], set()
+
+    def read_out():
+        for raw in proc.stdout:
+            lines.append(raw)
+            if '"type":"assistant"' in raw or '"type": "assistant"' in raw:
+                try:
+                    ev = json.loads(raw)
+                    turns.add((ev.get("message") or {}).get("id") or len(turns))
+                except ValueError:
+                    pass
+
+    def read_err():
+        errs.append(proc.stderr.read())
+
+    readers = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
+    for t in readers:
+        t.start()
+    killed = ""
+    steer_path = env["PROMINENCE_STEER_FILE"]
+    try:
+        try:
+            proc.stdin.write(message)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        b = pulse.budget(timeout, tier, time.monotonic())
+        wrapped = False
+        while proc.poll() is None:
+            now = time.monotonic()
+            if not wrapped and (now >= b["soft_at"] or len(turns) >= b["soft_turns"]):
+                wrapped = True
+                why = "time" if now >= b["soft_at"] else "turn"
+                try:
+                    save_json(steer_path, [{"id": f"wrapup-{label}", "system": True,
+                                            "text": pulse.WRAP_UP.format(why=why)}])
+                except OSError:
+                    pass
+                print(f"workflow {label}: {why} budget nearly spent ({len(turns)} turns), told it to wrap up",
+                      flush=True)
+            if now >= b["hard_at"] or len(turns) >= b["hard_turns"]:
+                killed = "timed out" if now >= b["hard_at"] else f"turn limit ({len(turns)})"
+                try:
+                    os.killpg(proc.pid, 15)
+                except OSError:
+                    pass
+                break
+            time.sleep(1)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+        for t in readers:
+            t.join(timeout=10)
     finally:
         workflow_proc = None
-    results = []
-    for raw in (out or "").splitlines():
+        try:
+            os.remove(steer_path)
+        except OSError:
+            pass
+    return lines, "".join(e or "" for e in errs), proc.returncode, killed, len(turns)
+
+
+def workflow_message(group, now):
+    """The run's message: one workflow, or several co-due ones sharing a run."""
+    def block(p, multi):
+        w = p["w"]
+        late = now - (w.get("next_run") or now)
+        head = (f"Workflow `{w['id']}`: \"{w['name']}\" ({wf.describe(w['schedule'])}), run #{w.get('runs', 0) + 1}.\n"
+                + ("" if multi else f"Now: {wf.fmt(now)}. ")
+                + f"Scheduled for {wf.fmt(w.get('next_run'))}"
+                + (f" (running {wf.human(late - late % 60)} late; the bot was down)" if late > 600 else
+                   " (pulled a little early to share this run)" if late < -60 else "") + ".\n\n")
+        return (head + f"Task:\n{w['task']}\n" + p["pf_note"]
+                + (f"\nA quick triage pass suggests looking first at: {p['focus']}\n" if p["focus"] else "") + "\n"
+                f"This workflow's memo: {w.get('state') or '(none)'}\n"
+                "Notes from its last runs (oldest first):\n"
+                + ("\n".join(f"  {wf.fmt(h['time'])} {'(texted)' if h['sent'] else '(quiet)'} {(h.get('note') or '')[:350]}"
+                             for h in w.get("history", [])[-4:]) or "  (first run)") + "\n")
+    multi = len(group) > 1
+    if multi:
+        ids = ", ".join(f"`{p['w']['id']}`" for p in group)
+        msg = (f"Now: {wf.fmt(now)}. {len(group)} workflows came due together and share this one run ({ids}): do "
+               "each task, then send at most ONE text covering whatever is worth saying across all of them (or "
+               "SKIP). Instead of a single NOTE line, end with one `NOTE[<id>]: ...` line per workflow (and "
+               "`TOPIC[<id>]:` / `FOLLOWUP[<id>]:` / `URGENT[<id>]:` the same way when they apply).\n\n"
+               + "\n".join(f"### {i + 1}. " + block(p, True) for i, p in enumerate(group)) + "\n")
+    else:
+        msg = block(group[0], False) + "\n"
+    sent_lately = wf.told(7)
+    msg += ("Texted to the owner outside direct replies in the last 7 days (all workflows, newest last):\n"
+            + ("\n".join(f"  {wf.fmt(e['time'])} ({e['source']}): {' '.join(e['text'].split())[:220]}"
+                         for e in sent_lately[-12:]) or "  (nothing)") + "\n\n")
+    extra = pulse.suppress_text() + pulse.principles_text()
+    if extra:
+        msg += extra + "\n"
+    msg += (f"Your recent DM conversation with the owner (newest last):\n{owner_dm_history(12)}\n"
+            + dm_handoff_text() + owner_presence_text().strip() + "\n")
+    return msg
+
+
+def deliver(text, source, topic=None, urgent=False):
+    """Send a workflow's text now, or hold it for the morning if the owner's asleep and it can wait. Returns
+    'sent' or 'queued'."""
+    now = time.time()
+    if pulse.should_queue(urgent, now, owner_last_active(), owner_status()):
+        pulse.queue_text(text, source, topic, now)
+        wf.log_sent(source, text, topic=topic, queued=True)
+        return "queued"
+    send_dm(owner_dm_channel, text)
+    wf.log_sent(source, text, topic=topic)
+    return "sent"
+
+
+def flush_queued_texts():
+    """Send texts held overnight once the owner has been active since, or the night is over."""
+    if not pulse.pending() or not owner_dm_channel or owner_chat_busy():
+        return
+    for e in pulse.take_flushable(time.time(), owner_last_active()):
+        try:
+            send_dm(owner_dm_channel, e["text"])
+            print(f"queued text from {e['source']} sent: {e['text'][:80]!r}", flush=True)
+        except Exception as ex:
+            print("queued text send error:", repr(ex), flush=True)
+
+
+def _run_workflow(w):
+    """One workflow (and any co-due routine ones it can share an agent with): zero-LLM preflight, cheap triage,
+    then a model run at the right tier; its reply (minus the bookkeeping lines) is texted to the owner unless it's
+    SKIP."""
+    head = prepare_workflow(w)
+    if not head:
+        return
+    group = [head]
+    if WORKFLOW_BATCH and pulse.can_batch(w) and head["tier"] != "high":
+        for c in pulse.batch_candidates(w, list(wf.load()["workflows"].values()), time.time()):
+            p = prepare_workflow(c, early=(c.get("next_run") or 0) > time.time())
+            if p and p["tier"] != "high":
+                group.append(p)
+    run_group(group)
+
+
+def run_group(group):
+    now = time.time()
+    ids = [p["w"]["id"] for p in group]
+    label = "+".join(ids)
+    tier = pulse.max_tier(*(p["tier"] for p in group))
+    message = workflow_message(group, now)
+    lite = tier == "low"
+    tools = AGENT_TOOLS_LITE if lite else AGENT_TOOLS
+    # the system prompt stays byte-stable across runs (presence and other live facts are in the message), so runs
+    # close together get prompt-cache reads instead of re-creating it
+    system = WORKFLOW_SYSTEM.format(name=NAMES[OWNER_MODE], style=OWNER_STYLE[OWNER_MODE],
+                                    tools=tools.format(here=HERE)) + WORKFLOW_EXTRA + standing_rules()
+    effort = pulse.TIERS[tier]["effort"] or "medium"
+    blob = " ".join(p["w"]["task"] + " " + (p["w"].get("state") or "") for p in group)
+    strict = lite and not re.search(r"\b(gmail|email|mail|connector|calendar|chrome|browser|mcp)\b", blob, re.I)
+    sid = str(uuid.uuid4())
+    cmd = workflow_cmd(tier, system, effort, sid, strict_mcp=strict)
+    timeout = max((p["w"].get("timeout") or WORKFLOW_TIMEOUT) for p in group) + 300 * (len(group) - 1)
+    env = {**os.environ, **GIT_ID, "PROMINENCE_SOURCE": f"workflow {group[0]['w']['id']}",
+           "PROMINENCE_STEER_FILE": config.data(f"wfsteer_{sid}.json")}  # steer_hook.py reads it
+    model = pulse.TIERS[tier]["model"]
+    lines_out, err, rc, killed, n_turns = run_budgeted(cmd, message, timeout, tier, env, label)
+    results, usage = [], {}
+    for raw in lines_out:
         try:
             ev = json.loads(raw)
         except ValueError:
             continue
         if isinstance(ev, dict) and ev.get("type") == "result":
             results.append(ev.get("result") or "")
-    if results:
-        out = results[-1]
-    elif out and out.lstrip().startswith("{"):
-        out = ""  # stream with no result event (killed): nothing to say
-    lines = (out or "").strip().splitlines()
-    notes = [l for l in lines if l.strip().startswith("NOTE:")]
+            usage = pulse.usage_from_result(ev)  # a re-woken run's later results carry the session's running totals
+    usage.update(model=model, tier=tier)
+    if not usage.get("turns"):
+        usage["turns"] = n_turns
+    # stream-json: a run that waits on background agents/shells gets woken several times; only the last result is
+    # the run's answer
+    out = next((r for r in reversed(results) if r.strip()), "")
+    text, per, plain = pulse.split_output(out, ids)
     # GENERAL: a one-liner for #general, when the run's news concerns something that happened there
-    general = [l.strip()[8:].strip() for l in lines if l.strip().startswith("GENERAL:")]
-    text = "\n".join(l for l in lines if not l.strip().startswith(("NOTE:", "GENERAL:"))).strip()
-    note = notes[-1].strip()[5:].strip() if notes else ""
-    if proc.returncode or api_failed(text):
+    general = plain["GENERAL"]
+
+    def note_for(wid):
+        n = per[wid]["NOTE"] or (plain["NOTE"] if len(group) == 1 or not any(per[i]["NOTE"] for i in ids) else [])
+        return n[-1] if n else ""
+
+    failed = (bool(rc) and not out and not killed) or api_failed(text) or (bool(killed) and not out)
+    if failed:
         # claude -p puts outage errors on stdout and leaves stderr empty
-        why = (err or "").strip() or (lines[-1].strip() if lines else "")
-        note = note or f"(run failed, exit {proc.returncode}: {why[:200]})"
-        if (api_failed(text) or api_failed(why)) and wf.retry(w["id"], note):
-            print(f"workflow {w['id']}: outage ({why[:80]!r}), retrying in 20m", flush=True)
-            return
-        text, general = "", []
+        why = killed or (err or "").strip() or (out.strip().splitlines()[-1] if out.strip() else "")
+        for p in group:
+            wid = p["w"]["id"]
+            note = note_for(wid) or f"(run failed, exit {rc}: {why[:200]})"
+            if (api_failed(text) or api_failed(why)) and wf.retry(wid, note):
+                print(f"workflow {wid}: outage ({why[:80]!r}), retrying in 20m", flush=True)
+                continue
+            wf.finish(wid, note, False, usage=usage)
+            pulse.log_usage(wid, "budget" if killed else "run", usage=pulse_share(usage, len(group)), tier=tier,
+                            model=model, note=note)
+        print(f"workflow {label}: failed ({why[:100]})", flush=True)
+        return
+    if killed:
+        print(f"workflow {label}: {killed}, kept its last result", flush=True)
     if general and general[-1] and logged_in:
         typing()
         time.sleep(2)
         call("POST", API, {"content": clip(general[-1], 300), "allowed_mentions": {"parse": []}})
-        print(f"workflow {w['id']}: posted in #general {general[-1][:80]!r}", flush=True)
+        print(f"workflow {label}: posted in #general {general[-1][:80]!r}", flush=True)
     # a SKIP line anywhere means quiet: runs sometimes explain themselves first ("nothing changed... SKIP")
     skipped = any(l.strip().strip("`*").upper().rstrip(".") == "SKIP" for l in text.splitlines())
-    send = bool(text) and not skipped and owner_dm_channel
+    topics = [pulse.topic_slug(t) for wid in ids for t in per[wid]["TOPIC"]] + [pulse.topic_slug(t) for t in plain["TOPIC"]]
+    topics = [t for t in topics if t]
+    urgent = any(p["w"].get("urgent") for p in group) or pulse.is_urgent(plain["URGENT"]) or \
+        any(pulse.is_urgent(per[i]["URGENT"]) for i in ids if per[i]["URGENT"])
+    send = bool(text) and not skipped and bool(owner_dm_channel)
+    how, muted = "", []
+    if send and topics and not urgent:
+        muted = [t for t in topics if pulse.is_suppressed(t)]
+        if len(muted) == len(topics):  # everything it wanted to say is a topic the owner waved off lately
+            send = False
     if send:
         # runs sometimes narrate around the text ("i texted you this:") or drift out of the voice. A model pass
         # decides what the actual message is and voices it, no regex rules
@@ -3539,10 +3847,51 @@ def _run_workflow(w):
         if not text:
             send = False
         if send:
-            send_dm(owner_dm_channel, text)
-            wf.log_sent(f"workflow {w['id']}", text)
-    wf.finish(w["id"], note, bool(send))
-    print(f"workflow {w['id']}: {'texted ' + repr(text[:80]) if send else 'quiet'} | {note[:100]}", flush=True)
+            how = deliver(text, f"workflow {label}", topics[0] if topics else None, urgent)
+    fus = []
+    for wid in ids:
+        raw = per[wid]["FOLLOWUP"] + (plain["FOLLOWUP"] if wid == ids[0] else [])
+        for fu in pulse.parse_followups([f"FOLLOWUP: {r}" for r in raw]):
+            clean, why = pulse.validate_followup(fu)
+            if not clean:
+                print(f"workflow {wid}: follow-up dropped ({why})", flush=True)
+                continue
+            fid, how_fu = wf.add_followup(wid, clean)
+            fus.append(f"{how_fu} {fid}" if fid else f"dropped ({how_fu})")
+    share = pulse_share(usage, len(group))
+    for p in group:
+        wid = p["w"]["id"]
+        note = note_for(wid)
+        # in a batched run, the text belongs to the workflows that tagged a TOPIC (or all, if none did)
+        wants = len(group) == 1 or bool(per[wid]["TOPIC"]) or not any(per[i]["TOPIC"] for i in ids)
+        if muted and not send and wants:
+            note = f"(suppressed) muted topic(s) {', '.join(muted)}; drafted: {' '.join(text.split())[:160]} | {note}"
+        if how == "queued":
+            note = f"(queued for when the owner's up) {note}"
+        if fus and wid == ids[0]:
+            note += f" [follow-ups: {', '.join(fus)}]"
+        contributed = send and wants
+        wf.finish(wid, note, bool(contributed), usage=share)
+        pulse.log_usage(wid, "run", sent=contributed, usage=share, tier=tier, model=model, note=note)
+        pulse.commit_fingerprints(wid)  # only now: a run that failed doesn't hide the change from the next one
+        bump = re.search(r"NEEDS:\s*(mid|high)", note or "", re.I)
+        if bump:
+            wf_set(wid, tier_bump=bump.group(1).lower())
+        elif p["w"].get("tier_bump"):
+            wf_set(wid, tier_bump=None)
+        held_since.pop(wid, None)
+    cost = f" ${usage.get('cost', 0):.2f}" if usage.get("cost") else ""
+    print(f"workflow {label} [{model}{cost}, {usage.get('turns')} turns]: "
+          f"{('texted ' if how == 'sent' else 'queued ') + repr(text[:80]) if send else 'quiet'} | "
+          f"{note_for(ids[0])[:100]}", flush=True)
+
+
+def pulse_share(usage, n):
+    """One workflow's share of a batched run's usage."""
+    if n <= 1:
+        return usage
+    return {k: (round(v / n, 5) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in usage.items()}
 
 
 def clock_skew(unknown=0):
@@ -3565,9 +3914,20 @@ def clock_skew(unknown=0):
 def workflow_worker():
     """Run due workflows one at a time; keep the context index fresh."""
     next_index = time.monotonic() + 300
+    next_prune = 0.0
     while True:
         try:
+            if time.monotonic() >= next_prune:  # zero-LLM: follow-ups whose window passed before they could run
+                next_prune = time.monotonic() + 120
+                gone = wf.prune_expired()
+                if gone:
+                    print("follow-ups expired before running:", gone, flush=True)
+            flush_queued_texts()
             for w in wf.due():
+                cur = wf.load()["workflows"].get(w["id"])
+                if not cur or not cur.get("enabled", True) or not cur.get("next_run") or cur["next_run"] > time.time():
+                    continue  # already ran as part of an earlier batch
+                w = cur
                 skew = clock_skew(None)
                 framed = wf.load().get("frame", 0)
                 if skew is None and framed:  # times follow a clock set behind and it can't tell if that's over
@@ -3582,7 +3942,15 @@ def workflow_worker():
                 if skew > 600:
                     print(f"workflow {w['id']}: held, clock is off by {skew / 60:+.0f} min", flush=True)
                     break
+                # the owner chat is mid-reply: give it up to 10 min instead of running alongside it
+                if owner_chat_busy() and not w.get("urgent"):
+                    first = held_since.setdefault(w["id"], time.time())
+                    if time.time() - first < WORKFLOW_HOLD_MAX:
+                        if time.time() - first < 21:
+                            print(f"workflow {w['id']}: held while the owner chat is busy", flush=True)
+                        continue
                 run_workflow(w)
+                held_since.pop(w["id"], None)
             if wf.future_made() and abs(clock_skew()) <= 600:  # clock is back: fix times set while it was ahead
                 print("workflow times rewound (made while the clock was ahead):", wf.rewind_future(), flush=True)
         except Exception as e:
@@ -3740,6 +4108,200 @@ def clock_worker():
 
 
 threading.Thread(target=clock_worker, daemon=True).start()
+
+
+# --- background upkeep: how the owner took proactive texts, memory extraction, the weekly review ---
+TOPIC_SUPPRESSION, AUTO_MEMORY, WEEKLY_REVIEW = config.TOPIC_SUPPRESSION, config.AUTO_MEMORY, config.WEEKLY_REVIEW
+
+
+def time_snowflake(t):
+    return str(int((t * 1000 - 1420070400000)) << 22)
+
+
+def owner_msgs_between(start, end, limit=100):
+    """The owner's DM messages to the bot between two times, oldest first."""
+    if not owner_dm_channel:
+        return []
+    msgs = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages"
+                       f"?after={time_snowflake(start)}&limit={limit}") or []
+    if not isinstance(msgs, list):
+        return []
+    return sorted((m for m in msgs if m.get("author", {}).get("id") == ADMIN_ID
+                   and start <= snowflake_time(m["id"]) <= end), key=lambda m: int(m["id"]))
+
+
+REACTION_WINDOW = 30 * 60
+
+
+def classify_reactions(now=None):
+    """For each proactive workflow text from the last few hours whose 30-min window has passed: no reply = ignored
+    (no model), else a one-word verdict from the fast model. Declines mute the topic 1d -> 7d -> 30d; an explicit
+    'remind me' unmutes."""
+    if not TOPIC_SUPPRESSION:
+        return
+    now = now or time.time()
+    for e in wf.told(0.25):
+        if not e.get("source", "").startswith("workflow") or now - e["time"] < REACTION_WINDOW:
+            continue
+        if pulse.classified(e["time"]):
+            continue
+        topic = e.get("topic") or ""
+        replies = owner_msgs_between(e["time"], e["time"] + REACTION_WINDOW)
+        rec = {"time": now, "sent_time": e["time"], "source": e["source"], "topic": topic, "text": e["text"][:300]}
+        if not replies:
+            rec["verdict"] = "ignored"
+        else:
+            said = "\n".join((m.get("content") or "")[:300] for m in replies[:6])
+            word, usage = pulse.cheap(pulse.REACTION_PROMPT.format(topic=topic or "?", sent=e["text"][:1200],
+                                                                   reply=said, mins=REACTION_WINDOW // 60),
+                                      timeout=60, prefer="haiku")
+            rec.update(verdict=pulse.parse_reaction(word), reply=said[:300])
+            pulse.log_usage("owner-feedback", "review", usage=usage, model=usage.get("model"), note=rec["verdict"])
+            if rec["verdict"] == "declined" and topic:
+                m = pulse.decline(topic, said[:120], now)
+                print(f"owner feedback: {topic} declined, muted until {wf.fmt(m['until'])}", flush=True)
+            elif rec["verdict"] == "remind" and topic:
+                pulse.unsuppress(topic)
+        pulse.log_reaction(rec)
+
+
+MEMORY_IDLE = 20 * 60      # extract once the DM has been quiet this long...
+MEMORY_MIN_MSGS = 4        # ...and the owner sent at least this many messages since the last pass
+MEMORY_MAX_WAIT = 6 * 3600  # (or any at all, once this long has passed)
+
+
+def extract_memories(now=None):
+    """Batched background memory extraction after DM conversations: one fast-model call over the messages since
+    the last pass, saved with `context.py note` tagged auto-memory. Secrets are redacted before the model sees
+    anything and filtered out of what it returns."""
+    if not AUTO_MEMORY or not owner_dm_channel:
+        return
+    now = now or time.time()
+    st = pulse.read_json(pulse.MEMORY_STATE, {})
+    after = st.get("last_id") or time_snowflake(now - 86400)
+    msgs = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages?after={after}&limit=100") or []
+    if not isinstance(msgs, list) or not msgs:
+        return
+    msgs = sorted(msgs, key=lambda m: int(m["id"]))
+    owner = [m for m in msgs if m.get("author", {}).get("id") == ADMIN_ID]
+    if now - snowflake_time(msgs[-1]["id"]) < MEMORY_IDLE or not owner:
+        return
+    if len(owner) < MEMORY_MIN_MSGS and now - st.get("time", 0) < MEMORY_MAX_WAIT:
+        return
+    convo = []
+    for m in msgs:
+        line = " ".join((m.get("content") or "").split())[:400]
+        if not line:
+            continue
+        if pulse.looks_secret(line):
+            line = "[redacted]"
+        who = "you" if m["author"]["id"] == BOT_ID else "owner"
+        convo.append(f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(m['id'])))} {who}: {line}")
+    convo_text = "\n".join(convo)[-12000:]
+    try:
+        notes = subprocess.run([sys.executable, os.path.join(HERE, "context.py"), "notes"], capture_output=True,
+                               text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        notes = ""
+    notes = "\n".join(l[:200] for l in notes.splitlines()[:60])
+    prompt = pulse.MEMORY_PROMPT.format(limit=5, today=time.strftime("%Y-%m-%d"), notes=notes or "(none)",
+                                        convo=convo_text)
+    text, usage = pulse.cheap(prompt, timeout=120, prefer="haiku")
+    items = pulse.clean_memories(pulse.json_in(text) if text else None)
+    saved = []
+    for it in items:
+        cmd = [sys.executable, os.path.join(HERE, "context.py"), "note", it["text"], "--tags", ",".join(it["tags"])]
+        if it["expires"]:
+            cmd += ["--expires", it["expires"]]
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            saved.append(it["text"][:80])
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    pulse.log_usage("memory-extract", "memory", usage=usage, model=usage.get("model"), note=f"{len(saved)} notes")
+    if text:  # an empty/failed answer retries next pass; anything answered moves the checkpoint
+        with pulse.locked(pulse.MEMORY_STATE, {}) as s:
+            s.update(last_id=msgs[-1]["id"], time=now, saved=len(saved))
+    if saved:
+        print(f"memory: saved {len(saved)} notes: {saved}", flush=True)
+
+
+REVIEW_EVERY = 7 * 86400
+
+
+def weekly_review(now=None, force=False):
+    """Sundays from 18:00 (or when forced): distil which proactive texts the owner liked vs ignored into a ≤6-line
+    principles note that workflow runs and triage see (runs/pulse/principles.md in the data dir, also a context
+    note)."""
+    if not WEEKLY_REVIEW and not force:
+        return
+    now = now or time.time()
+    st = pulse.read_json(os.path.join(pulse.DIR, "review_state.json"), {})
+    lt = time.localtime(now)
+    if not force and (now - st.get("time", 0) < REVIEW_EVERY - 6 * 3600 or lt.tm_wday != 6 or lt.tm_hour < 18):
+        return
+    sent = [e for e in wf.told(7) if e.get("source", "").startswith("workflow")]
+    if not sent:
+        return
+    verdicts = {round(r["sent_time"]): r for r in pulse.reactions(8)}
+    items = []
+    for e in sent[-40:]:
+        r = verdicts.get(round(e["time"]))
+        if r:
+            resp = r.get("verdict", "?") + (f": {' '.join(r.get('reply', '').split())[:160]}" if r.get("reply") else "")
+        else:
+            rep = owner_msgs_between(e["time"], e["time"] + 3600)
+            resp = ("replied: " + " / ".join(" ".join((m.get("content") or "").split())[:100] for m in rep[:3])) \
+                if rep else "no reply within 1h"
+        if pulse.looks_secret(resp):
+            resp = "(reply redacted)"
+        items.append(f"- {wf.fmt(e['time'])} [{e['source'][9:]}{'/' + e['topic'] if e.get('topic') else ''}] "
+                     f"{' '.join(e['text'].split())[:220]}\n  -> {resp}")
+    try:
+        old = open(pulse.PRINCIPLES).read().strip()
+    except OSError:
+        old = "(none yet)"
+    text, usage = pulse.cheap(pulse.REVIEW_PROMPT.format(old=old, items="\n".join(items)), timeout=120,
+                              prefer="haiku")
+    lines = pulse.clean_principles(text)
+    pulse.log_usage("weekly-review", "review", usage=usage, model=usage.get("model"), note=f"{len(lines)} lines")
+    if not lines:
+        return
+    pulse._ensure()
+    with open(pulse.PRINCIPLES, "w") as f:
+        f.write("\n".join(f"- {l}" for l in lines) + "\n")
+    # keep exactly one context note with them (replace last week's)
+    if st.get("note_id"):
+        subprocess.run([sys.executable, os.path.join(HERE, "context.py"), "forget", str(st["note_id"])],
+                       capture_output=True, text=True, timeout=30)
+    note_id = None
+    try:
+        out = subprocess.run([sys.executable, os.path.join(HERE, "context.py"), "note",
+                              "Proactive-text principles (weekly self-review of what the owner liked vs ignored): "
+                              + " | ".join(lines), "--tags", "principles,auto-memory"],
+                             capture_output=True, text=True, timeout=30).stdout
+        m = re.search(r"saved note #(\d+)", out)
+        note_id = m.group(1) if m else None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    save_json(os.path.join(pulse.DIR, "review_state.json"), {"time": now, "note_id": note_id, "lines": lines})
+    print(f"weekly review: {len(lines)} principles", flush=True)
+
+
+def upkeep_worker():
+    """Every 5 min: classify reactions to proactive texts, extract memories from a quiet DM, weekly review. Each
+    step is fast-model or zero-LLM, and runs only when there's something to look at."""
+    time.sleep(90)
+    while True:
+        for step in (classify_reactions, extract_memories, weekly_review):
+            try:
+                step()
+            except Exception as e:
+                print(f"upkeep {step.__name__} error:", repr(e), flush=True)
+        time.sleep(300)
+
+
+threading.Thread(target=upkeep_worker, daemon=True).start()
 
 
 # --- self-updates: selfupdate.py restart leaves a request; carried out once nothing is running ---

@@ -3,8 +3,16 @@ a schedule (reminders, recurring check-ins). Each run is a fresh agent with full
 decides whether anything is worth DMing the owner about. Run with python3, from anywhere:
 
   workflows.py add "<task>" --name NAME <when> [--until YYYY-MM-DD] [--times N] [--timeout MIN]
-      <when> is one of:  --at "YYYY-MM-DD HH:MM"   --in 2h30m   --every 3h   --cron "MIN HOUR DOM MON DOW"
+                    [--preflight "<sh>"] [--tier low|mid|high] [--force-hours H] [--max-skips N] [--urgent]
+      <when> is one of:  --at "YYYY-MM-DD HH:MM"   --in 2h30m   --every 3h   --cron "MIN HOUR DOM MON DOW"   --event
       (cron is local time; e.g. "30 9,21 * * *" = 9:30 and 21:30 daily, "0 18 * * 0" = Sundays 18:00)
+      --event: no schedule, only runs when triggered (`trigger <id>`, e.g. from the end of a long job's script),
+      once unless --times N. Use it instead of polling something with --every.
+      --preflight: a zero-LLM shell check run before any model wakes: exit 10 = quiet skip, anything else
+      runs the model with its output as context (see preflight.py for ready-made checks). Every recurring
+      check needs one unless it can't be expressed without a model. --force-hours H / --max-skips N: a real run
+      anyway after H hours / N skips in a row. --tier: low / mid (default) / high, i.e. by default the fast
+      model / sonnet / the main model. --urgent: its texts are time-critical and go out even at night.
   workflows.py list [--all]          active workflows (--all: also finished/paused)
   workflows.py show <id>             everything about one, including its recent runs
   workflows.py edit <id> [--name N] [--task "..."] [<when>] [--until D] [--times N] [--timeout MIN]
@@ -12,6 +20,9 @@ decides whether anything is worth DMing the owner about. Run with python3, from 
   workflows.py pause <id> | resume <id> | rm <id> | run <id> (run now)
   workflows.py state <id> "<text>"   replace the memo a workflow keeps between its runs
   workflows.py told [--days N]       what's been sent to the owner proactively lately (all sources)
+  workflows.py trigger <id>          run an event workflow now
+  workflows.py usage [--days N]      model runs, skips, texts and cost per workflow (the usage ledger)
+  workflows.py suppress [clear <topic> | add <topic> [--why W]]   topics muted after the owner waved them off
 
 The task is written for a future you: say what to check and what's worth telling the owner, not
 the exact words. One-off reminders end after their single run.
@@ -136,6 +147,8 @@ def cron_next(expr, after):
 
 
 def describe(s):
+    if "on" in s:
+        return "on event"
     if "at" in s:
         return "once at " + fmt(s["at"])
     if "every" in s:
@@ -157,6 +170,8 @@ def fmt(ts):
 def next_after(w, after, frame=0):
     """`frame`: how far the store's times are shifted to follow a clock set behind (see reframe)."""
     s = w["schedule"]
+    if "on" in s:  # event-driven: only `trigger` sets next_run
+        return None
     if "at" in s:
         t = s["at"] if not w.get("runs") else None
     elif "every" in s:
@@ -240,22 +255,97 @@ def reframe(skew):
     return shift
 
 
-def finish(wid, note, sent, now=None):
-    """Record a run and schedule the next one (or retire the workflow)."""
+def finish(wid, note, sent, now=None, usage=None, skip=False):
+    """Record a run and schedule the next one (or retire the workflow). `skip`: a zero-LLM/triage skip, which
+    doesn't count towards --times and keeps event/one-off workflows waiting instead of ending them."""
     now = now or time.time()
     with store() as data:
         w = data["workflows"].get(wid)
         if not w:
             return
-        w["runs"] = w.get("runs", 0) + 1
+        if not skip:
+            w["runs"] = w.get("runs", 0) + 1
         w.pop("retries", None)
         w["last_run"] = now
-        w.setdefault("history", []).append({"time": now, "sent": sent, "note": note})
+        h = {"time": now, "sent": sent, "note": note}
+        if usage:
+            h["usage"] = {k: usage[k] for k in ("cost", "turns", "model", "tier") if usage.get(k) is not None}
+        w.setdefault("history", []).append(h)
         w["history"] = w["history"][-KEEP_RUNS:]
-        w["next_run"] = next_after(w, now, data.get("frame", 0))
+        s = w["schedule"]
+        if skip and ("at" in s or "on" in s):
+            # a one-off/event whose preflight said 'not yet': look again in `recheck` (default 30 min) until it
+            # expires, rather than retiring it unrun
+            w["next_run"] = now + (w.get("recheck") or 1800)
+            if w.get("until") and w["next_run"] > w["until"]:
+                w["next_run"] = None
+        elif "on" in s:
+            w["next_run"] = None
+            if not (w.get("times") and w.get("runs", 0) < w["times"]):
+                w["enabled"] = False
+                w["finished"] = now
+            return
+        else:
+            w["next_run"] = next_after(w, now, data.get("frame", 0))
         if not w["next_run"]:
             w["enabled"] = False
             w["finished"] = now
+
+
+def trigger(wid, now=None):
+    """Make an event workflow (or any active one) due now. Returns True if it was triggered."""
+    now = now or time.time()
+    with store() as data:
+        w = data["workflows"].get(wid)
+        if not w or w.get("finished"):
+            return False
+        w["enabled"], w["next_run"] = True, now
+    return True
+
+
+def add_followup(parent, fu, now=None):
+    """Turn a run's FOLLOWUP (already validated by pulse.validate_followup) into a one-off workflow keyed by its
+    intent: the same key updates the existing one instead of adding another; at most pulse.MAX_FOLLOWUPS open.
+    Returns (id, "added"|"updated") or (None, why)."""
+    import pulse
+    now = now or time.time()
+    with store() as data:
+        ws = data["workflows"]
+        wid = "fu-" + fu["key"]
+        cur = ws.get(wid)
+        open_fus = [w for w in ws.values() if w["id"].startswith("fu-") and not w.get("finished")
+                    and w.get("enabled", True)]
+        if not (cur and not cur.get("finished")) and len(open_fus) >= pulse.MAX_FOLLOWUPS:
+            return None, f"already {len(open_fus)} open follow-ups"
+        parent_w = ws.get(parent) or {}
+        task = (f"Follow-up check scheduled by the `{parent}` workflow: {fu['question']}\n\nFirst check whether "
+                "it's still relevant (already done, answered or over? dm.py recent, workflows.py told). Text the "
+                "owner only if the answer changes what they should do now; otherwise SKIP. This one-off ends after "
+                "it runs.")
+        w = {"id": wid, "name": wid, "task": task, "schedule": {"at": fu["check_at"]}, "created": now, "runs": 0,
+             "enabled": True, "until": fu["expires_at"], "times": 1, "state": "", "timeout": None, "history": [],
+             "origin": parent, "tier": parent_w.get("tier") if parent_w.get("tier") in ("low", "mid") else None}
+        how = "added"
+        if cur and not cur.get("finished"):
+            how = "updated"
+            w["history"], w["created"] = cur.get("history", []), cur.get("created", now)
+        w["next_run"] = fu["check_at"]
+        ws[wid] = w
+    return wid, how
+
+
+def prune_expired(now=None):
+    """End one-offs whose `until` passed before they could run (a follow-up past its expires_at). Returns ids."""
+    now = now or time.time()
+    gone = []
+    with store() as data:
+        for w in data["workflows"].values():
+            if (w.get("enabled", True) and not w.get("finished") and w.get("until") and w["until"] < now
+                    and ("at" in w["schedule"] or "on" in w["schedule"])):
+                w["enabled"], w["finished"], w["next_run"] = False, now, None
+                w.setdefault("history", []).append({"time": now, "sent": False, "note": "(expired before it ran)"})
+                gone.append(w["id"])
+    return gone
 
 
 def retry(wid, note, now=None, wait=1200, limit=6):
@@ -297,9 +387,14 @@ def real_now():
     return now
 
 
-def log_sent(source, text):
+def log_sent(source, text, topic=None, queued=False):
+    e = {"time": real_now(), "source": source, "text": text}
+    if topic:
+        e["topic"] = topic
+    if queued:
+        e["queued"] = True
     with open(OUTBOX, "a") as f:
-        f.write(json.dumps({"time": real_now(), "source": source, "text": text}) + "\n")
+        f.write(json.dumps(e) + "\n")
 
 
 def told(days=7, since=None):
@@ -341,10 +436,13 @@ def _schedule_from(opts):
     if opts.get("cron"):
         cron_next(opts["cron"], now)  # validates
         return {"cron": opts["cron"]}
+    if opts.get("event"):
+        return {"on": "event"}
     return None
 
 
-def _parse(args, flags=("name", "task", "at", "in", "every", "cron", "until", "times", "days", "timeout")):
+def _parse(args, flags=("name", "task", "at", "in", "every", "cron", "until", "times", "days", "timeout", "preflight",
+                         "tier", "force-hours", "max-skips", "why", "preflight-timeout")):
     opts, rest = {}, []
     k = 0
     while k < len(args):
@@ -363,8 +461,38 @@ def _parse(args, flags=("name", "task", "at", "in", "every", "cron", "until", "t
 
 def _line(w):
     status = "paused" if not w.get("enabled", True) and not w.get("finished") else \
-        "done" if w.get("finished") else "next " + fmt(w.get("next_run"))
-    return f"{w['id']}: {w['name']} — {describe(w['schedule'])}, {status}, {w.get('runs', 0)} runs"
+        "done" if w.get("finished") else \
+        ("waiting for a trigger" if "on" in w["schedule"] and not w.get("next_run") else "next " + fmt(w.get("next_run")))
+    extra = (", preflight" if w.get("preflight") else "") + (f", tier {w['tier']}" if w.get("tier") else "")
+    return f"{w['id']}: {w['name']} — {describe(w['schedule'])}, {status}, {w.get('runs', 0)} runs{extra}"
+
+
+def _apply_opts(w, opts):
+    """The flags add and edit share. Raises ValueError on a bad value."""
+    if opts.get("preflight") is not None and opts.get("preflight") is not True:
+        w["preflight"] = opts["preflight"].strip() or None
+        if not w["preflight"]:
+            w.pop("preflight")
+    if opts.get("tier"):
+        t = str(opts["tier"]).lower()
+        if t not in ("low", "mid", "high", "auto"):
+            raise ValueError("--tier is low, mid, high (or auto to clear it)")
+        if t == "auto":
+            w.pop("tier", None)
+        else:
+            w["tier"] = t
+    for k, cast in (("force-hours", float), ("max-skips", int), ("preflight-timeout", int)):
+        if opts.get(k) not in (None, True):
+            key = k.replace("-", "_")
+            v = cast(opts[k])
+            if v:
+                w[key] = v
+            else:
+                w.pop(key, None)
+    if opts.get("urgent"):
+        w["urgent"] = True
+    if opts.get("not-urgent"):
+        w.pop("urgent", None)
 
 
 def main(argv):
@@ -377,7 +505,7 @@ def main(argv):
             task = opts.get("task") or " ".join(rest) or (sys.stdin.read() if not sys.stdin.isatty() else "")
             sched = _schedule_from(opts)
             if not task.strip() or not sched:
-                print("need a task and one of --at/--in/--every/--cron")
+                print("need a task and one of --at/--in/--every/--cron/--event")
                 return 1
             with store() as data:
                 wid = slug(opts.get("name") or task[:30], data["workflows"])
@@ -387,6 +515,7 @@ def main(argv):
                      "times": int(opts["times"]) if opts.get("times") else None, "state": "",
                      "timeout": int(opts["timeout"]) * 60 if opts.get("timeout") else None,
                      "history": []}
+                _apply_opts(w, opts)
                 w["next_run"] = next_after(w, time.time(), data.get("frame", 0))
                 data["workflows"][wid] = w
             print("added " + _line(w))
@@ -406,9 +535,16 @@ def main(argv):
             if w.get("until") or w.get("times"):
                 print(f"ends: {fmt(w.get('until')) if w.get('until') else ''} "
                       f"{str(w['times']) + ' runs' if w.get('times') else ''}")
+            if w.get("preflight"):
+                print(f"preflight: {w['preflight']}")
+            print("tier: " + (w.get("tier") or "auto") + "".join(
+                f", {k.replace('_', '-')} {w[k]}" for k in ("force_hours", "max_skips", "preflight_timeout", "urgent")
+                if w.get(k)))
             print(f"state: {w.get('state') or '-'}")
             for h in w.get("history", []):
-                print(f"  {fmt(h['time'])} {'SENT' if h['sent'] else 'quiet'}: {h.get('note') or ''}")
+                u = h.get("usage") or {}
+                cost = f" [${u['cost']:.2f} {u.get('model') or ''}]" if u.get("cost") else ""
+                print(f"  {fmt(h['time'])} {'SENT' if h['sent'] else 'quiet'}{cost}: {h.get('note') or ''}")
         elif cmd == "edit":
             with store() as data:
                 w = data["workflows"].get(rest[0])
@@ -428,6 +564,7 @@ def main(argv):
                     w["times"] = int(opts["times"])
                 if opts.get("timeout"):
                     w["timeout"] = int(opts["timeout"]) * 60
+                _apply_opts(w, opts)
                 if sched or opts.get("until") or opts.get("times"):
                     w["next_run"] = next_after(w, time.time(), data.get("frame", 0))
             print("updated " + _line(w))
@@ -449,6 +586,25 @@ def main(argv):
                 else:
                     w["state"] = " ".join(rest[1:]) or (sys.stdin.read() if not sys.stdin.isatty() else "")
             print("removed" if cmd == "rm" else _line(w) if cmd != "state" else "state saved")
+        elif cmd == "trigger":
+            if not rest:
+                print("trigger <id>")
+                return 1
+            ok = trigger(rest[0])
+            print(("triggered " + _line(load()["workflows"][rest[0]])) if ok else "not triggered (no such "
+                  "workflow, or it's finished)")
+        elif cmd == "usage":
+            import pulse
+            print(pulse.usage_report(float(opts.get("days", 7))))
+        elif cmd == "suppress":
+            import pulse
+            if rest[:1] == ["clear"] and len(rest) > 1:
+                print("cleared" if pulse.unsuppress(rest[1]) else "wasn't muted")
+            elif rest[:1] == ["add"] and len(rest) > 1:
+                e = pulse.decline(rest[1], opts.get("why") or "set by hand")
+                print(f"muted {pulse.topic_slug(rest[1])} until {fmt(e['until'])}")
+            else:
+                print(pulse.suppress_text() or "nothing muted")
         elif cmd == "told":
             for e in told(float(opts.get("days", 7))):
                 print(f"{fmt(e['time'])} [{e['source']}] {' '.join(e['text'].split())[:400]}")

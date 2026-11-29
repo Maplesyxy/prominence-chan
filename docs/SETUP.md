@@ -71,6 +71,16 @@ Run it as a service (launchd / systemd templates in `deploy/`): see [SETUP.md](.
 | `work_label` | how the agent describes the machine it's working on |
 | `data_dir` | where state, logs and the index live (default: this folder) |
 | `doc_roots`, `project_roots` | folders indexed for the owner agent's memory |
+| `workflow_tiers` | per-tier overrides for scheduled runs: `{"mid": {"model": "sonnet", "effort": "medium", "turns": 80, "reserve": 8}}` (defaults: low = `fast_model`, mid = sonnet, high = `claude_model`) |
+| `workflow_default_tier`, `workflow_high_ids` | the tier a workflow runs at unless it sets `--tier` (default `mid`), and id prefixes that run high (default the self-improve, gap-fix and disk-clean runs) |
+| `workflow_triage` | let the fast model skip a routine recurring run when nothing changed (default `true`; never two skips in a row) |
+| `workflow_batch` | routine workflows due within 15 min of each other share one agent run and one text (default `true`) |
+| `night_hours` | `[start, end)` local hours when a non-urgent workflow text waits until the owner is around (default `[1, 8]`, `[]` = never) |
+| `topic_suppression` | classify how the owner took each proactive text; a topic they wave off is muted 1 day, then 7, then 30 (default `true`) |
+| `auto_memory` | after a DM conversation goes quiet, the fast model saves new durable facts as `auto-memory` notes (secrets filtered; default `true`) |
+| `weekly_review` | Sundays 18:00, a ≤6-line note on what kinds of proactive texts the owner liked or ignored, shown to workflow runs (default `true`) |
+| `preflight_inputs` | name -> shell commands for `preflight.py inputs <name>` (see below) |
+| `preflight_soon_tags` | context note tags `preflight.py soon` reads (default `["exam", "deadline"]`) |
 | `attribution` | credit in the profile bio (enforced to stay at the end), the working activity and the pfp link (default `true`) |
 | `source_url`, `attribution_line` | the link (default `https://github.com/prominence-chan`), and the bio's last line (default `MIT · github.com/prominence-chan`; must keep `MIT` and that link) |
 | `upstream_repo`, `upstream_branch`, `upstream_url` | where `upstream.py` looks for updates (and `contribute.py` sends PRs) |
@@ -88,6 +98,42 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 
 </details>
 
+## Scheduled workflows and their gates
+
+Most scheduled check-ins end with nothing worth saying, so the model is the last thing a run reaches, not the
+first. For each due workflow the bot goes through, in order:
+
+1. **Preflight** (zero-LLM): the workflow's `--preflight` shell command. Exit 10 = nothing to do, recorded as a
+   quiet skip; any other exit runs the model with the command's output in its message (so it needn't fetch it
+   again). A crash or timeout also runs the model. `--force-hours H` / `--max-skips N` force a real run anyway,
+   so a buggy check can't hide things forever.
+2. **Triage** (fast model, routine recurring workflows with some history only): a short yes/no on whether a
+   full run would just end in SKIP. It can also pick a tier and say what to look at first.
+3. **The run**, at its tier (low / mid / high), with a turn and time budget. When the last part of the budget
+   starts, a wrap-up notice goes in through `steer_hook.py`, so a long run still ends with its text or SKIP and
+   its NOTE. Routine workflows due together share one run and send at most one text.
+
+Ready-made preflights in `preflight.py`:
+
+```sh
+# rerun only when the inputs change (or a memo DUE:/CHECK: line says so, or at 11:00, or after 12h)
+workflows.py add "check my mail for anything I have to act on" --name mail --every 2h \
+  --preflight "python3 preflight.py unchanged mail --force-at 11 --force-hours 12 -- python3 preflight.py inputs mail"
+# only wake up when something dated is within 36h
+workflows.py add "heads-up the day before an exam or deadline" --name heads-up --cron "0 7,19 * * *" \
+  --preflight "python3 preflight.py soon 36h" --force-hours 48 --urgent
+```
+
+with, in `config.json`, `"preflight_inputs": {"mail": ["python3 ~/bin/unread_subjects.py"]}`. Any shell command
+works as a preflight; exit 10 is the only convention.
+
+After a run, the bot reads bookkeeping lines out of its reply (never sent): `TOPIC:` (for muting topics the owner
+waves off), `URGENT: yes` (send even at night), `FOLLOWUP: {...}` (a one-off check later, at most 6 open), and
+`NEEDS: mid|high` in the NOTE (the next run gets a bigger model). `--event` workflows have no schedule and run
+when something calls `workflows.py trigger <id>` (the end of a long job's script, say) instead of polling.
+`workflows.py usage` shows model runs, skips, texts and cost per workflow; `workflows.py suppress` the muted topics.
+State lives in `runs/pulse/` in the data dir.
+
 ## Project layout
 
 | file | what it is |
@@ -97,6 +143,7 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 | `config.py` | settings |
 | `attribution.py` | the MIT + github.com/prominence-chan credit, kept at the end of the bio |
 | `workflows.py`, `context.py`, `dm.py` | the owner agent's schedules, memory and texting |
+| `pulse.py`, `preflight.py` | the gates and bookkeeping around scheduled workflows: tiers, budgets, usage ledger, follow-ups, muted topics, the overnight queue; zero-LLM preflight checks |
 | `promises.py`, `steer_hook.py`, `send.py` | follow-ups, mid-task steering and posting for running agents |
 | `discord_read.py`, `discord_react.py`, `mod.py` | the agent's Discord tools |
 | `selfupdate.py` | safe self-editing |
@@ -104,6 +151,7 @@ config file. Turn on Discord's developer mode to copy ids with right click > Cop
 | `contribute.py`, `leakcheck.py` | batched pull requests of the bot's own improvements, and the leak check guarding them |
 | `deploy/` | launchd and systemd templates |
 | `tools/` | extras |
+| `tests/` | unit tests (`python3 -m unittest discover -s tests`) |
 
 ## Credit
 

@@ -1,6 +1,8 @@
 """PostToolUse hook for the owner's agent: hands it any messages the owner sent while it was working that the bot
 routed to it as a steer (steer_<session>.json), so the running task can adjust mid-way instead of finishing
-first. Messages it never picks up (no more tool calls before the reply) are left for the bot to queue."""
+first. Messages it never picks up (no more tool calls before the reply) are left for the bot to queue. A scheduled
+workflow run names its own file in $PROMINENCE_STEER_FILE, where the bot puts its wrap-up notice when the run's
+budget is nearly spent."""
 import json, os, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,8 +14,8 @@ def main():
         sid = json.load(sys.stdin).get("session_id") or ""
     except ValueError:
         return
-    path = config.data(f"steer_{sid}.json")
-    if not sid or not os.path.exists(path):
+    path = os.environ.get("PROMINENCE_STEER_FILE") or config.data(f"steer_{sid}.json")
+    if not (sid or os.environ.get("PROMINENCE_STEER_FILE")) or not os.path.exists(path):
         return
     taken = path + f".taken.{os.getpid()}"
     try:
@@ -30,9 +32,11 @@ def main():
     os.remove(taken)
     if not items:
         return
+    notices = [it for it in items if it.get("system")]  # the bot's own budget notices for scheduled runs
+    items = [it for it in items if not it.get("system")]
     dms = [it for it in items if not it.get("from")]
     thread = [it for it in items if it.get("from")]  # from the Discord thread on a work-mode request
-    parts = []
+    parts = ["[" + it["text"] + "]" for it in notices]
     if dms:
         parts.append("[The owner just texted you while you're working on this; it's for the task you're on right now. "
                      "Take it into account from here (change course if it asks you to), and cover it in your final reply.]\n"

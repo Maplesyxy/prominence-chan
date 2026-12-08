@@ -151,7 +151,7 @@ State lives in `runs/pulse/` in the data dir.
 | `selfupdate.py` | safe self-editing |
 | `upstream.py` | updates from upstream: proposals, auto-apply after a timeout, rollback ([OVERLAY.md](OVERLAY.md)) |
 | `contribute.py`, `leakcheck.py` | batched pull requests of the bot's own improvements, and the leak check guarding them |
-| `overlay_bridge.py`, `overlay_remote.py`, `overlay_pair.py` | the desktop overlay's endpoint (and its stand-in, `overlay_bridge.py mock`), optional remote mode and pairing |
+| `overlay_bridge.py`, `overlay_local.py`, `overlay_remote.py`, `overlay_pair.py` | the desktop overlay's endpoint (and its stand-in, `overlay_bridge.py mock`), its store for chats with the app's Discord switch off, optional remote mode and pairing |
 | `deploy/` | launchd and systemd templates |
 | `tools/` | extras |
 | `tests/` | unit tests (`python3 -m unittest discover -s tests`) |

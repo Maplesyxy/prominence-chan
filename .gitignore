@@ -17,6 +17,8 @@ CHANGELOG.md
 versions/
 runs/
 guest-workspace/
+overlay_local/
+overlay_avatar.png
 mudae_off
 
 # logs and caches

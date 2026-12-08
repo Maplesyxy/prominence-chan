@@ -105,6 +105,38 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(got["images"], ["120x80"])
         self.assertTrue(any(r.get("delivered") and r["id"] == sent["id"] for r in rows))
 
+    def wait_done(self, sent):
+        for _ in range(40):
+            st = self.req(f"/status?id={sent['id']}&after={sent['after']}")
+            if st["done"]:
+                return st
+            time.sleep(0.1)
+        self.fail("never done")
+
+    def test_discord_switch(self):
+        ids = {}
+        for name, body in (("missing", {}), ("off", {"discord": False}), ("on", {"discord": True})):
+            sent = self.req("/send", dict(body, text=f"switch {name}"))
+            ids[sent["id"]] = name == "on"
+            st = self.wait_done(sent)
+            self.assertIn(f"(discord {'on' if name == 'on' else 'off'})", st["messages"][0]["text"])
+        rows = [json.loads(line) for line in open(self.backend.log)]
+        got = {r["id"]: r["discord"] for r in rows if r.get("id") in ids and "text" in r}
+        self.assertEqual(got, ids)
+
+    def test_media(self):
+        st = self.wait_done(self.req("/send", {"text": "show me /mockimage"}))
+        url = st["messages"][0]["images"][0]
+        self.assertTrue(url.startswith("/media?k="))
+        self.assertEqual(ob.png_size(self.req(url)), (128, 128))
+        for bad in ("/media?k=nope", "/media", "/media?k=../endpoint.json"):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self.req(bad)
+            self.assertEqual(e.exception.code, 404)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.req(url, headers={"Authorization": "Bearer nope"})
+        self.assertEqual(e.exception.code, 401)
+
     def test_stop_and_errors(self):
         self.assertEqual(self.req("/send", {"text": "/stop"})["immediate"], "nothing running")
         with self.assertRaises(urllib.error.HTTPError) as e:

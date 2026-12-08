@@ -16,9 +16,18 @@ refused, so web pages can't reach it:
 
   GET  /ping                        {"ok": true, "busy": bool}
   GET  /avatar                      the bot's avatar (PNG)
-  POST /send {text, images: [b64]}  {"id", "after"}: a request id and the message id replies come after;
+  POST /send {text, images: [b64], discord: bool}
+                                    {"id", "after"}: a request id and the message id replies come after;
                                     or {"immediate": text} for things answered on the spot ("/stop")
-  GET  /status?id=&after=           {"done", "working", "route", "messages": [{id, text, images, files}]}
+  GET  /status?id=&after=           {"done", "working", "route", "messages": [{id, text, images: [url],
+                                    files: [{name, url}]}]}
+  GET  /media?k=<key>               a file a reply links to as /media?k=... (relative to this endpoint, same
+                                    token), with its content type
+
+"discord" is the app's Discord switch (missing = false). On, the question is mirrored into the owner's DM and the
+replies are the bot's DM messages after it. Off, nothing is posted to Discord: the question and the turn's replies
+(its final answer and anything it sends with dm.py say/ask/file) stay in the bot's local store (overlay_local.py),
+their images and files served by /media, while the exchange still joins the owner's conversation for later turns.
 
 Try an overlay without Discord or a bot (also what CI uses):
 
@@ -26,7 +35,8 @@ Try an overlay without Discord or a bot (also what CI uses):
 
 serves the same endpoint (same code) with a stand-in backend: every /send is logged as a JSON line (text, image
 sizes, and the color of each quarter of each image), and answered after a moment of "working" with a reply that
-says what arrived. Ctrl+C stops it.
+says what arrived (and whether the Discord switch was on). A question containing "/mockimage" also gets an image
+back through /media. Ctrl+C stops it.
 """
 import base64, hmac, http.server, json, os, secrets, struct, subprocess, sys, threading, time, urllib.parse, uuid
 import zlib
@@ -219,9 +229,14 @@ class Backend:
         """PNG bytes or None."""
         return None
 
-    def send(self, text, images, device=None):
-        """`images`: PNG bytes, at most MAX_IMAGES. Returns {"id", "after"} or {"immediate": text}."""
+    def send(self, text, images, device=None, discord=False):
+        """`images`: PNG bytes, at most MAX_IMAGES. `discord`: the app's Discord switch. Returns {"id", "after"} or
+        {"immediate": text}."""
         raise NotImplementedError
+
+    def media(self, key):
+        """A file a reply links to as /media?k=<key>: (bytes, content type), or None."""
+        return None
 
     def status(self, rid, after):
         return {"done": True, "unknown": True, "messages": [], "working": None}
@@ -284,6 +299,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not after.isdigit():
                     return self._reply(400, {"error": "bad after"})
                 return self._reply(200, self.backend.status((q.get("id") or [""])[0], after))
+            if u.path == "/media":
+                got = self.backend.media((q.get("k") or [""])[0])
+                return self._reply(200, got[0], got[1]) if got else self._reply(404, {"error": "no such file"})
             return self._reply(404, {"error": "not found"})
         except Exception as e:
             print("overlay error:", repr(e), flush=True)
@@ -314,7 +332,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._reply(400, {"error": "empty"})
             if text.lower() == "/stop" and not images:
                 return self._reply(200, {"id": None, "immediate": self.backend.stop()})
-            return self._reply(200, self.backend.send(text, images, self.device))
+            return self._reply(200, self.backend.send(text, images, self.device, discord=bool(body.get("discord"))))
         except Exception as e:
             print("overlay error:", repr(e), flush=True)
             return self._reply(500, {"error": repr(e)[:200]})
@@ -397,6 +415,7 @@ class MockBackend(Backend):
         self.log, self.save, self.delay = log, save, delay
         self.reqs, self.lock = {}, threading.RLock()
         self.png = mock_avatar()
+        self.files = {}  # media key -> (bytes, content type)
 
     def busy(self):
         now = time.time()
@@ -405,7 +424,7 @@ class MockBackend(Backend):
     def avatar(self):
         return self.png
 
-    def send(self, text, images, device=None):
+    def send(self, text, images, device=None, discord=False):
         rid = uuid.uuid4().hex[:12]
         sizes = ["%dx%d" % png_size(b) if png_size(b) else "not-png" for b in images]
         grids = [quarters(b) for b in images]
@@ -415,7 +434,7 @@ class MockBackend(Backend):
                 with open(os.path.join(self.save, f"{rid}-{k}.png"), "wb") as f:
                     f.write(b)
         entry = {"id": rid, "text": text, "images": sizes, "quarters": grids, "bytes": [len(b) for b in images],
-                 "at": time.time()}
+                 "at": time.time(), "discord": bool(discord)}
         print("SEND", json.dumps(entry), flush=True)
         self._log(entry)
         after = str(int(time.time() * 1000))
@@ -423,8 +442,16 @@ class MockBackend(Backend):
         if images:
             answer += "\n\n" + "\n".join(f"- image {k + 1}: {s}" + (f", quarters {' '.join(g)}" if g else "")
                                          for k, (s, g) in enumerate(zip(sizes, grids)))
+        answer += f"\n\n(discord {'on' if discord else 'off'})"
+        media = []
+        if "/mockimage" in text:
+            key = uuid.uuid4().hex[:16] + ".png"
+            with self.lock:
+                self.files[key] = (self.png, "image/png")
+            media = [f"/media?k={key}"]
         with self.lock:
-            self.reqs[rid] = {"at": time.time(), "after": after, "answer": answer, "delivered": False}
+            self.reqs[rid] = {"at": time.time(), "after": after, "answer": answer, "images": media,
+                              "delivered": False}
         return {"id": rid, "after": after}
 
     def status(self, rid, after):
@@ -435,7 +462,7 @@ class MockBackend(Backend):
             age = time.time() - r["at"]
             msgs = []
             if age > self.delay:
-                msgs.append({"id": str(int(r["after"]) + 1), "text": r["answer"], "images": [], "files": []})
+                msgs.append({"id": str(int(r["after"]) + 1), "text": r["answer"], "images": r["images"], "files": []})
                 if not r["delivered"]:
                     r["delivered"] = True
                     self._log({"id": rid, "delivered": True, "at": time.time()})
@@ -444,6 +471,10 @@ class MockBackend(Backend):
 
     def stop(self):
         return "nothing running"
+
+    def media(self, key):
+        with self.lock:
+            return self.files.get(key)
 
     def _log(self, entry):
         if self.log:

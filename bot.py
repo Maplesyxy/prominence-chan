@@ -5,7 +5,7 @@ connection only to show as online. Boots at random as a dry texter or an anime g
 """
 if __name__ != "__main__":  # importing this would boot a second live bot that talks in the main channel
     raise ImportError("bot.py is the running bot, not a library: copy the function you need out via ast instead of importing it")
-import base64, collections, getpass, io, json, math, os, queue, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
+import base64, collections, getpass, io, json, math, mimetypes, os, queue, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
 import email.utils, urllib.error, urllib.parse, urllib.request
 
 import config  # settings: config.json / env vars (see config.example.json)
@@ -2617,12 +2617,19 @@ ANSWER_FILE = config.data("ask_answer.json")  # ...and the owner's next message 
 
 # the desktop overlay (overlay_bridge.py; the apps are prominence-overlay): its questions join this same owner conversation. The endpoint
 # itself starts further down, once everything it calls exists.
+import overlay_local  # noqa: E402  the overlay's own message store, for questions sent with its Discord switch off
 OVERLAY_MARK = f"-# {config.OWNER_NAME or 'owner'} via overlay"  # first line of the mirrored question in the DM
 OVERLAY_NOTE = ("(sent from the desktop overlay, not typed in Discord; your reply reaches them there and in this "
                 "DM as usual)\n")
+# the app's Discord switch is off (its default): same session and tools, but the turn's output (the reply, dm.py
+# say/ask/file) goes only to the overlay (overlay_local.py), never the DM
+OVERLAY_NOTE_LOCAL = ("(sent from the desktop overlay with Discord off, not typed in Discord: this exchange stays in "
+                      "the overlay. Your reply and anything you send with dm.py say/ask/file go only to the overlay; "
+                      "nothing is posted in the DM, and dm.py react does nothing)\n")
 overlay_lock = threading.Lock()
-overlay_reqs = {}   # request id -> {"msg_id", "route", "done", "at"}
+overlay_reqs = {}   # request id -> {"msg_id", "route", "done", "at", "local"}
 overlay_cache = {}  # after id -> (monotonic time, messages)
+overlay_label = None  # what an overlay-only main turn is doing (it leaves the Discord activity alone)
 
 
 def overlay_finished(batch, main=False):
@@ -2634,6 +2641,53 @@ def overlay_finished(batch, main=False):
         for r in overlay_reqs.values():
             if r["msg_id"] in ids or (main and r["route"] == "steer" and r["msg_id"] not in pending):
                 r["done"] = True
+
+
+def is_local(batch):
+    """An overlay turn with Discord off: its output goes to the overlay's local store, not the DM."""
+    return any(m.get("overlay_local") for m in batch)
+
+
+def take_pending(ch, local):
+    """Pop the pending messages of one kind (overlay-only or not) for `ch`, leaving the rest queued; the caller holds
+    dm_lock. A turn never mixes the two, so each reply goes out on the side its question came from."""
+    q = dm_pending.get(ch) or []
+    took = [m for m in q if bool(m.get("overlay_local")) == local]
+    rest = [m for m in q if bool(m.get("overlay_local")) != local]
+    if rest:
+        dm_pending[ch] = rest
+    else:
+        dm_pending.pop(ch, None)
+    return took
+
+
+def crosses_sides(new):
+    """The running main turn answers on the other side (Discord vs overlay only) from `new`: a steer's answer would
+    land there, so a parallel copy takes it instead."""
+    return bool(owner_job) and bool(owner_job.get("local")) != is_local(new)
+
+
+def overlay_working(label):
+    """set_working() for an overlay-only main turn: the label shows in the overlay, the Discord activity is left as
+    is."""
+    global overlay_label
+    overlay_label = (label[1] if isinstance(label, tuple) else label) if label else None
+
+
+def overlay_reply(text):
+    """send_dm() for an overlay-only turn: the same parts, into the overlay's store."""
+    parts = [p for p in dm_parts(text) if p.strip()]
+    for part in (["\n\n".join(parts)] if len(parts) > 5 else parts):
+        overlay_local.post(part)
+    promises.spawn(text)
+
+
+def owner_send(channel, text, local):
+    """A reply to the owner, on the side the question came from."""
+    if local:
+        overlay_reply(text)
+    else:
+        send_dm(channel, text)
 
 
 def dm_typing(channel):
@@ -2855,17 +2909,24 @@ def owner_turn(channel, batch, retried=False, side=False):
         cmd += ["--fork-session"]
     if not side:
         cmd += ["--settings", STEER_SETTINGS]
+    local = is_local(batch)
+    env = {**os.environ, **GIT_ID, "PROMINENCE_SOURCE": "owner"}
+    env.pop("PROMINENCE_OVERLAY_LOCAL", None)
+    if local:  # dm.py say/ask/file write to the overlay's store instead of the DM
+        env["PROMINENCE_OVERLAY_LOCAL"] = "1"
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd=os.path.expanduser("~"), start_new_session=True,
-                            env={**os.environ, **GIT_ID, "PROMINENCE_SOURCE": "owner"})
+                            text=True, cwd=os.path.expanduser("~"), start_new_session=True, env=env)
     if side:
         side_procs.add(proc)
     else:
         owner_proc = proc
-        owner_job.update(text="\n\n".join(dm_text(m) for m in batch)[:1500], started=time.monotonic(), sid=sid)
+        owner_job.update(text="\n\n".join(dm_text(m) for m in batch)[:1500], started=time.monotonic(), sid=sid,
+                         local=local)
     done, owner_started = threading.Event(), time.monotonic()
 
-    turn = TurnPresence(channel, batch[-1], lambda: dm_typing(channel), reading_time(batch))
+    # overlay only: no typing in the DM and no "on it" reaction (there's no Discord message to react to)
+    turn = TurnPresence(channel, None if local else batch[-1],
+                        (lambda: None) if local else (lambda: dm_typing(channel)), reading_time(batch))
     errors, out = [], ""
     reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
     reader.start()
@@ -2896,13 +2957,13 @@ def owner_turn(channel, batch, retried=False, side=False):
                     if block.get("type") == "tool_use":
                         turn.tool(block)
                         if not side:
-                            set_working(work_label(block))
+                            (overlay_working if local else set_working)(work_label(block))
             elif event.get("type") == "result":
                 out = keep_result(out, event.get("result"))
         proc.wait()
     finally:
         if not side:
-            set_working(None)
+            (overlay_working if local else set_working)(None)
             owner_proc = None
             owner_job.clear()
         side_procs.discard(proc)
@@ -3114,7 +3175,8 @@ def dm_responder(channel):
     arrive while it's working."""
     while True:
         with dm_lock:
-            batch = dm_pending.pop(channel, [])
+            q = dm_pending.get(channel) or []
+            batch = take_pending(channel, bool(q[0].get("overlay_local"))) if q else []
             if not batch:
                 dm_busy.discard(channel)
                 return
@@ -3132,7 +3194,7 @@ def dm_responder(channel):
                 if w > 1.5:
                     print(f"dm cost: {name(batch[-1])} reply ${ask_cost.value:.3f} -> {w:.1f}x", flush=True)
             if reply:
-                send_dm(channel, reply)
+                owner_send(channel, reply, is_local(batch))
             if not owner:  # the owner's agent can read these with discord_read.py dms
                 with open(DM_LOG, "a") as f:
                     f.write(json.dumps({"time": time.strftime("%m-%d %H:%M"), "channel": channel,
@@ -3249,7 +3311,11 @@ def route_owner(new):
 def steer_or_fork(ch, new, how=None):
     """The owner texted while the main agent was busy: hand it to that agent mid-run, or to a parallel one."""
     how = how or route_owner(new)
-    print(f"dm owner while busy -> {how}: {new[-1].get('content', '')[:60]!r}", flush=True)
+    local = is_local(new)
+    if how == "steer" and crosses_sides(new):
+        how = "new"
+    print(f"dm owner while busy -> {how}{' (overlay only)' if local else ''}: {new[-1].get('content', '')[:60]!r}",
+          flush=True)
     if how == "steer" and owner_job.get("sid") and owner_proc and owner_proc.poll() is None:
         path = config.data(f"steer_{owner_job['sid']}.json")
         with dm_lock:
@@ -3267,7 +3333,7 @@ def steer_or_fork(ch, new, how=None):
             try:
                 reply = owner_turn(ch, new, side=True)
                 if reply:
-                    send_dm(ch, reply)
+                    owner_send(ch, reply, local)
                 try:
                     log = json.load(open(SIDE_NEWS_FILE))
                 except (OSError, ValueError):
@@ -3366,7 +3432,8 @@ def message_edited(d):
     if m["author"].get("id") != ADMIN_ID:
         if hidden(m, dm=True) or not logged_in or dm_allow(m["author"]["id"], 1)[0] < 1:
             return
-    if m["author"].get("id") == ADMIN_ID and owner_proc and owner_proc.poll() is None and owner_job.get("sid"):
+    if (m["author"].get("id") == ADMIN_ID and owner_proc and owner_proc.poll() is None and owner_job.get("sid")
+            and not owner_job.get("local")):
         path = config.data(f"steer_{owner_job['sid']}.json")  # straight in: an edit is about the work
         with dm_lock:
             try:
@@ -3466,10 +3533,19 @@ def overlay_speaker(m):
 
 
 def owner_dm_history(n=20):
+    """The DM's last n messages, with the overlay-only exchanges (Discord off) merged in where they happened."""
     msgs = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages?limit={n}") or []
-    return "\n".join(f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(m['id'])))} "
-                     f"{overlay_speaker(m)}: {(m.get('content') or '')[:500].removeprefix(OVERLAY_MARK).strip()}"
-                     for m in sorted(msgs, key=lambda m: int(m["id"]))) or "(empty)"
+    rows = [(int(m["id"]), overlay_speaker(m), (m.get("content") or "")[:500].removeprefix(OVERLAY_MARK).strip())
+            for m in (msgs if isinstance(msgs, list) else [])]
+    try:
+        for r in overlay_local.recent(n):
+            extra = " [image]" * len(r.get("images") or []) + "".join(f" [file: {f['name']}]" for f in r.get("files") or [])
+            rows.append((int(r["id"]), "owner (via the overlay, Discord off)" if r.get("who") == "owner"
+                         else "you (overlay only)", ((r.get("text") or "")[:500] + extra).strip()))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print("overlay history:", repr(e)[:120], flush=True)
+    return "\n".join(f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(str(i))))} {who}: {text}"
+                     for i, who, text in sorted(rows)[-n:]) or "(empty)"
 
 
 def dm_handoff_text():
@@ -6310,8 +6386,10 @@ REPLY_MENTIONS = {"parse": ["users", "roles", "everyone"], "replied_user": False
 
 # --- the desktop overlay (prominence-overlay: a floating avatar + chat box on the owner's computer; overlay_bridge.py): talks
 # to this same owner conversation from any app, without Discord open. Localhost only, with a bearer token from a 0600
-# file. A question goes in as if the owner had DMed it (same session, routing, tools); it's mirrored into the DM (with
-# its images) so the history stays in one place, and the app shows the bot's DM messages that follow it. ---
+# file. A question goes in as if the owner had DMed it (same session, routing, tools). With the app's Discord switch on
+# it's mirrored into the DM (with its images) so the history stays in one place, and the app shows the bot's DM
+# messages that follow it; off (the default) nothing is posted: the turn's output goes to overlay_local.py and the app
+# reads it from there. ---
 import overlay_bridge  # noqa: E402
 import overlay_remote  # noqa: E402  opt-in: overlays on other machines over tailscale (overlay_pair.py)
 
@@ -6350,8 +6428,10 @@ class BotOverlay(overlay_bridge.Backend):
         except OSError:
             return open(path, "rb").read() if os.path.exists(path) else None
 
-    def send(self, text, images, device=None):
-        """`device`: the paired remote device (overlay_remote) it came from; None = an overlay on this computer."""
+    def send(self, text, images, device=None, discord=False):
+        """`device`: the paired remote device (overlay_remote) it came from; None = an overlay on this computer.
+        discord=False (the app's switch, off by default): nothing goes to the DM, the turn answers into overlay_local
+        instead."""
         ch = owner_dm_channel
         if not ch:
             raise RuntimeError("no DM channel with the owner yet")
@@ -6362,31 +6442,42 @@ class BotOverlay(overlay_bridge.Backend):
         os.makedirs(IMAGE_DIR, exist_ok=True)
         paths = [p for p in (overlay_bridge.save_image(b, os.path.join(IMAGE_DIR, f"overlay-{rid}-{k}.jpg"),
                                                        IMAGE_MAX_SIDE) for k, b in enumerate(images)) if p]
-        mark = OVERLAY_MARK + (f" · {device['name']}" if device else "")
-        mirror = mark + ("\n" + (text if len(text) <= 1900 else text[:1900] + "…") if text else "")
-        sent = None
-        for k, path in enumerate(paths):
-            ext = path.rsplit(".", 1)[-1]
-            with open(path, "rb") as f:
-                got = post_file(ch, mirror if k == 0 else "", f"region-{k + 1}.{ext}", f.read(),
-                                content_type="image/png" if ext == "png" else "image/jpeg")
-            sent = sent or got
-        if not paths:
-            sent = call("POST", f"https://discord.com/api/v10/channels/{ch}/messages",
-                        {"content": mirror, "allowed_mentions": {"parse": []}})
-        msg_id = (sent or {}).get("id") or time_snowflake(time.time())
-        note = (OVERLAY_NOTE.replace("from the desktop overlay", f"from the desktop overlay on {device['name']} "
-                                     f"({device.get('os') or 'remote'}, over tailscale)") if device else OVERLAY_NOTE)
+        if discord:
+            mark = OVERLAY_MARK + (f" · {device['name']}" if device else "")
+            mirror = mark + ("\n" + (text if len(text) <= 1900 else text[:1900] + "…") if text else "")
+            sent = None
+            for k, path in enumerate(paths):
+                ext = path.rsplit(".", 1)[-1]
+                with open(path, "rb") as f:
+                    got = post_file(ch, mirror if k == 0 else "", f"region-{k + 1}.{ext}", f.read(),
+                                    content_type="image/png" if ext == "png" else "image/jpeg")
+                sent = sent or got
+            if not paths:
+                sent = call("POST", f"https://discord.com/api/v10/channels/{ch}/messages",
+                            {"content": mirror, "allowed_mentions": {"parse": []}})
+            msg_id = (sent or {}).get("id") or time_snowflake(time.time())
+        else:  # kept locally (for later turns' context), never posted
+            msg_id = overlay_local.post(text, images=paths, who="owner", device=(device or {}).get("name"))
+        note = OVERLAY_NOTE if discord else OVERLAY_NOTE_LOCAL
+        if device:
+            note = note.replace("from the desktop overlay", f"from the desktop overlay on {device['name']} "
+                                f"({device.get('os') or 'remote'}, over tailscale)")
         m = {"id": msg_id, "channel_id": ch, "content": note + text, "attachments": [], "local_images": paths,
              "author": {"id": ADMIN_ID, "username": config.OWNER, "global_name": config.OWNER}, "overlay": rid}
+        if not discord:
+            m["overlay_local"] = True
         with overlay_lock:
-            overlay_reqs[rid] = {"msg_id": msg_id, "route": "queue", "done": False, "at": time.time()}
+            overlay_reqs[rid] = {"msg_id": msg_id, "route": "queue", "done": False, "at": time.time(),
+                                 "local": not discord}
         qid = waiting_question()
         if qid:  # an agent is waiting on dm.py ask: this is the answer, like a DM would be
             with overlay_lock:
                 overlay_reqs[rid]["route"] = "answer"
+            # the asking turn keeps answering on its own side, so it gets no note about where its reply goes
+            answer = dict(m, content=f"(answered from the desktop overlay{'' if discord else ' with Discord off'})\n"
+                          + text)
             with open(ANSWER_FILE + ".tmp", "w") as f:
-                json.dump({"id": qid, "text": dm_text(m, images=True)}, f)
+                json.dump({"id": qid, "text": dm_text(answer, images=True)}, f)
             os.replace(ANSWER_FILE + ".tmp", ANSWER_FILE)
             os.remove(ASK_FILE)
         elif owner_proc and owner_proc.poll() is None:  # busy: steer it or start a parallel agent, like a DM now
@@ -6400,11 +6491,14 @@ class BotOverlay(overlay_bridge.Backend):
                 dm_busy.add(ch)
             if start:
                 threading.Thread(target=dm_responder, args=(ch,), daemon=True).start()
-        print(f"overlay: {text[:60]!r} +{len(paths)} image(s) -> {overlay_reqs[rid]['route']}", flush=True)
+        print(f"overlay{'' if discord else ' (discord off)'}: {text[:60]!r} +{len(paths)} image(s) -> "
+              f"{overlay_reqs[rid]['route']}", flush=True)
         return {"id": rid, "after": msg_id}
 
     def _route(self, ch, m, rid):
         how = route_owner([m])
+        if how == "steer" and crosses_sides([m]):
+            how = "new"
         with overlay_lock:
             overlay_reqs[rid]["route"] = how
         steer_or_fork(ch, [m], how)
@@ -6441,10 +6535,24 @@ class BotOverlay(overlay_bridge.Backend):
         done = (r["done"] or (r["route"] == "answer" and age > 5 and overlay_owner_idle()) or age > OWNER_MAX + 600)
         label = None
         w = working
-        if not done and w and isinstance(w.get("state"), str):
+        if not done and overlay_label:
+            label = overlay_label
+        elif not done and w and isinstance(w.get("state"), str):
             label = w["state"].removeprefix("▸ ").split(" · ")[0]
-        return {"done": bool(done), "working": label, "route": r["route"],
-                "messages": self.messages(after, fresh=bool(done)) if owner_dm_channel else []}
+        # Discord off: the local store only (an answer to a dm.py ask from a Discord turn also shows that turn's DM
+        # replies); Discord on: the DM, plus anything an overlay-only turn sent meanwhile
+        msgs = overlay_local.since(after)
+        if owner_dm_channel and (not r.get("local") or r["route"] == "answer"):
+            msgs = sorted(self.messages(after, fresh=bool(done)) + msgs, key=lambda x: int(x["id"]))
+        return {"done": bool(done), "working": label, "route": r["route"], "messages": msgs}
+
+    def media(self, key):
+        """An image or file an overlay-only turn sent (it has no Discord CDN url)."""
+        path = overlay_local.media_path(key)
+        if not path:
+            return None
+        with open(path, "rb") as f:
+            return f.read(), mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
 if config.get_bool("overlay", True):

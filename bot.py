@@ -2615,6 +2615,26 @@ owner_dm_channel = None
 ASK_FILE = config.data("ask_pending.json")   # an agent is waiting on dm.py ask...
 ANSWER_FILE = config.data("ask_answer.json")  # ...and the owner's next message goes here
 
+# the desktop overlay (overlay_bridge.py; the apps are prominence-overlay): its questions join this same owner conversation. The endpoint
+# itself starts further down, once everything it calls exists.
+OVERLAY_MARK = f"-# {config.OWNER_NAME or 'owner'} via overlay"  # first line of the mirrored question in the DM
+OVERLAY_NOTE = ("(sent from the desktop overlay, not typed in Discord; your reply reaches them there and in this "
+                "DM as usual)\n")
+overlay_lock = threading.Lock()
+overlay_reqs = {}   # request id -> {"msg_id", "route", "done", "at"}
+overlay_cache = {}  # after id -> (monotonic time, messages)
+
+
+def overlay_finished(batch, main=False):
+    """A turn that answered `batch` is over (main=True: the main agent's, so steers it took are answered too)."""
+    ids = {m.get("id") for m in batch}
+    with dm_lock:
+        pending = {m.get("id") for m in dm_pending.get(owner_dm_channel, [])}
+    with overlay_lock:
+        for r in overlay_reqs.values():
+            if r["msg_id"] in ids or (main and r["route"] == "steer" and r["msg_id"] not in pending):
+                r["done"] = True
+
 
 def dm_typing(channel):
     call("POST", f"https://discord.com/api/v10/channels/{channel}/typing")
@@ -2664,8 +2684,9 @@ def dm_text(m, images=False):
     for an agent to open with Read)."""
     files = [a["url"] for a in m.get("attachments", []) if not (images and (is_image(a) or is_video(a)))]
     text = "\n".join([m.get("content") or "", forwarded(m)] + [f"[attachment: {u}]" for u in files]
-                     + ([f"[image, saved at {f}: open it with the Read tool to see it]" for f in images_in([m])]
-                        if images else [])).strip()
+                     + ([f"[image, saved at {f}: open it with the Read tool to see it]"
+                         for f in images_in([m]) + list(m.get("local_images") or [])]
+                        if images else [f"[image: {os.path.basename(f)}]" for f in m.get("local_images") or []])).strip()
     ref = m.get("referenced_message") or {}
     if ref.get("content"):
         who = "your" if ref.get("author", {}).get("id") == BOT_ID else "their"
@@ -3122,6 +3143,9 @@ def dm_responder(channel):
                   f"-> {reply[:80]!r}", flush=True)
         except Exception as e:
             print("dm error:", repr(e), flush=True)
+        finally:
+            if channel == owner_dm_channel:
+                overlay_finished(batch, main=True)
 
 
 # Other people's DMs are rate limited per person: a bank of DM_BANK messages that refills evenly over a day
@@ -3222,9 +3246,9 @@ def route_owner(new):
     return "steer" if word.startswith("STEER") else "new"
 
 
-def steer_or_fork(ch, new):
+def steer_or_fork(ch, new, how=None):
     """The owner texted while the main agent was busy: hand it to that agent mid-run, or to a parallel one."""
-    how = route_owner(new)
+    how = how or route_owner(new)
     print(f"dm owner while busy -> {how}: {new[-1].get('content', '')[:60]!r}", flush=True)
     if how == "steer" and owner_job.get("sid") and owner_proc and owner_proc.poll() is None:
         path = config.data(f"steer_{owner_job['sid']}.json")
@@ -3255,6 +3279,8 @@ def steer_or_fork(ch, new):
                 print(f"dm (parallel agent): {new[-1].get('content', '')[:60]!r} -> {(reply or '')[:80]!r}", flush=True)
             except Exception as e:
                 print("parallel agent error:", repr(e), flush=True)
+            finally:
+                overlay_finished(new)
         threading.Thread(target=run, daemon=True).start()
         return
     with dm_lock:  # the main agent finished meanwhile: just the next turn
@@ -3433,10 +3459,16 @@ owner_dm_channel = _owner_dm["id"] if _owner_dm else None
 
 
 # --- scheduled workflows: run when due, text the owner only when the run decides it's worth it ---
+def overlay_speaker(m):
+    if m["author"]["id"] != BOT_ID:
+        return "owner"
+    return "owner (via the overlay)" if (m.get("content") or "").startswith(OVERLAY_MARK) else "you"
+
+
 def owner_dm_history(n=20):
     msgs = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages?limit={n}") or []
     return "\n".join(f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(m['id'])))} "
-                     f"{'you' if m['author']['id'] == BOT_ID else 'owner'}: {(m.get('content') or '')[:500]}"
+                     f"{overlay_speaker(m)}: {(m.get('content') or '')[:500].removeprefix(OVERLAY_MARK).strip()}"
                      for m in sorted(msgs, key=lambda m: int(m["id"]))) or "(empty)"
 
 
@@ -4986,15 +5018,15 @@ def partner_thread_for(channel, target):
     return channel
 
 
-def post_file(channel, text, filename, data, reply_to=None):
-    """Post a message with one text attachment (multipart)."""
+def post_file(channel, text, filename, data, reply_to=None, content_type="text/markdown"):
+    """Post a message with one attachment (multipart), text unless `content_type` says otherwise."""
     boundary = uuid.uuid4().hex
     payload = {"content": text, "allowed_mentions": REPLY_MENTIONS}
     if reply_to:
         payload["message_reference"] = {"message_id": reply_to, "fail_if_not_exists": False}
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
             + json.dumps(payload) + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{filename}\"\r\n"
-            "Content-Type: text/markdown\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+            f"Content-Type: {content_type}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(f"https://discord.com/api/v10/channels/{channel}/messages", data=body, method="POST",
                                  headers={"Authorization": "Bot " + TOKEN, "Content-Type": f"multipart/form-data; boundary={boundary}",
                                           "User-Agent": HEADERS["User-Agent"]})
@@ -6274,6 +6306,151 @@ def talked_over(target):
 
 # replies to `target` without pinging its author (other mentions in the text still work)
 REPLY_MENTIONS = {"parse": ["users", "roles", "everyone"], "replied_user": False}
+
+
+# --- the desktop overlay (prominence-overlay: a floating avatar + chat box on the owner's computer; overlay_bridge.py): talks
+# to this same owner conversation from any app, without Discord open. Localhost only, with a bearer token from a 0600
+# file. A question goes in as if the owner had DMed it (same session, routing, tools); it's mirrored into the DM (with
+# its images) so the history stays in one place, and the app shows the bot's DM messages that follow it. ---
+import overlay_bridge  # noqa: E402
+import overlay_remote  # noqa: E402  opt-in: overlays on other machines over tailscale (overlay_pair.py)
+
+
+def overlay_owner_idle():
+    with dm_lock:
+        busy = owner_dm_channel in dm_busy or bool(dm_pending.get(owner_dm_channel))
+    return not (busy or (owner_proc and owner_proc.poll() is None) or workflow_proc
+                or any(p.poll() is None for p in list(side_procs)) or os.path.exists(ASK_FILE))
+
+
+class BotOverlay(overlay_bridge.Backend):
+    def busy(self):
+        return not overlay_owner_idle()
+
+    def stop(self):
+        return "stopped" if kill_owner() else "nothing running"
+
+    def avatar(self, path=config.data("overlay_avatar.png")):
+        """The bot's Discord avatar, cached for a week."""
+        try:
+            if time.time() - os.path.getmtime(path) < 7 * 86400:
+                return open(path, "rb").read()
+        except OSError:
+            pass
+        me = call("GET", "https://discord.com/api/v10/users/@me") or {}
+        url = (f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=256" if me.get("avatar")
+               else "https://cdn.discordapp.com/embed/avatars/0.png")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "prominence-overlay"}),
+                                        timeout=15) as r:
+                data = r.read()
+            with open(path, "wb") as f:
+                f.write(data)
+            return data
+        except OSError:
+            return open(path, "rb").read() if os.path.exists(path) else None
+
+    def send(self, text, images, device=None):
+        """`device`: the paired remote device (overlay_remote) it came from; None = an overlay on this computer."""
+        ch = owner_dm_channel
+        if not ch:
+            raise RuntimeError("no DM channel with the owner yet")
+        rid = uuid.uuid4().hex[:12]
+        with overlay_lock:
+            for k in [k for k, r in overlay_reqs.items() if time.time() - r["at"] > 6 * 3600]:
+                del overlay_reqs[k]
+        os.makedirs(IMAGE_DIR, exist_ok=True)
+        paths = [p for p in (overlay_bridge.save_image(b, os.path.join(IMAGE_DIR, f"overlay-{rid}-{k}.jpg"),
+                                                       IMAGE_MAX_SIDE) for k, b in enumerate(images)) if p]
+        mark = OVERLAY_MARK + (f" · {device['name']}" if device else "")
+        mirror = mark + ("\n" + (text if len(text) <= 1900 else text[:1900] + "…") if text else "")
+        sent = None
+        for k, path in enumerate(paths):
+            ext = path.rsplit(".", 1)[-1]
+            with open(path, "rb") as f:
+                got = post_file(ch, mirror if k == 0 else "", f"region-{k + 1}.{ext}", f.read(),
+                                content_type="image/png" if ext == "png" else "image/jpeg")
+            sent = sent or got
+        if not paths:
+            sent = call("POST", f"https://discord.com/api/v10/channels/{ch}/messages",
+                        {"content": mirror, "allowed_mentions": {"parse": []}})
+        msg_id = (sent or {}).get("id") or time_snowflake(time.time())
+        note = (OVERLAY_NOTE.replace("from the desktop overlay", f"from the desktop overlay on {device['name']} "
+                                     f"({device.get('os') or 'remote'}, over tailscale)") if device else OVERLAY_NOTE)
+        m = {"id": msg_id, "channel_id": ch, "content": note + text, "attachments": [], "local_images": paths,
+             "author": {"id": ADMIN_ID, "username": config.OWNER, "global_name": config.OWNER}, "overlay": rid}
+        with overlay_lock:
+            overlay_reqs[rid] = {"msg_id": msg_id, "route": "queue", "done": False, "at": time.time()}
+        qid = waiting_question()
+        if qid:  # an agent is waiting on dm.py ask: this is the answer, like a DM would be
+            with overlay_lock:
+                overlay_reqs[rid]["route"] = "answer"
+            with open(ANSWER_FILE + ".tmp", "w") as f:
+                json.dump({"id": qid, "text": dm_text(m, images=True)}, f)
+            os.replace(ANSWER_FILE + ".tmp", ANSWER_FILE)
+            os.remove(ASK_FILE)
+        elif owner_proc and owner_proc.poll() is None:  # busy: steer it or start a parallel agent, like a DM now
+            with overlay_lock:
+                overlay_reqs[rid]["route"] = "routing"
+            threading.Thread(target=self._route, args=(ch, m, rid), daemon=True).start()
+        else:
+            with dm_lock:
+                dm_pending.setdefault(ch, []).append(m)
+                start = ch not in dm_busy
+                dm_busy.add(ch)
+            if start:
+                threading.Thread(target=dm_responder, args=(ch,), daemon=True).start()
+        print(f"overlay: {text[:60]!r} +{len(paths)} image(s) -> {overlay_reqs[rid]['route']}", flush=True)
+        return {"id": rid, "after": msg_id}
+
+    def _route(self, ch, m, rid):
+        how = route_owner([m])
+        with overlay_lock:
+            overlay_reqs[rid]["route"] = how
+        steer_or_fork(ch, [m], how)
+
+    def messages(self, after, fresh=False):
+        """The bot's DM messages after `after` (not the mirrored questions), cached briefly against polling."""
+        now = time.monotonic()
+        with overlay_lock:
+            hit = overlay_cache.get(after)
+            if hit and now - hit[0] < 1.5 and not fresh:
+                return hit[1]
+        got = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages?after={after}&limit=50")
+        out = []
+        for x in sorted(got or [], key=lambda x: int(x["id"])):
+            if x["author"]["id"] != BOT_ID or (x.get("content") or "").startswith(OVERLAY_MARK):
+                continue
+            files = x.get("attachments") or []
+            out.append({"id": x["id"], "text": x.get("content") or component_text(x) or embeds_text(x),
+                        "images": [a["url"] for a in files if is_image(a)],
+                        "files": [{"name": a.get("filename") or "file", "url": a["url"]}
+                                  for a in files if not is_image(a)]})
+        with overlay_lock:
+            overlay_cache[after] = (now, out)
+            for k in [k for k, v in overlay_cache.items() if now - v[0] > 30]:
+                del overlay_cache[k]
+        return out
+
+    def status(self, rid, after):
+        with overlay_lock:
+            r = dict(overlay_reqs.get(rid) or {})
+        if not r:
+            return {"done": True, "unknown": True, "messages": [], "working": None}
+        age = time.time() - r["at"]
+        done = (r["done"] or (r["route"] == "answer" and age > 5 and overlay_owner_idle()) or age > OWNER_MAX + 600)
+        label = None
+        w = working
+        if not done and w and isinstance(w.get("state"), str):
+            label = w["state"].removeprefix("▸ ").split(" · ")[0]
+        return {"done": bool(done), "working": label, "route": r["route"],
+                "messages": self.messages(after, fresh=bool(done)) if owner_dm_channel else []}
+
+
+if config.get_bool("overlay", True):
+    threading.Thread(target=overlay_bridge.serve, args=(BotOverlay(),), daemon=True).start()
+    if overlay_remote.enabled():
+        threading.Thread(target=overlay_bridge.serve_remote, args=(BotOverlay(), overlay_remote), daemon=True).start()
 
 
 last_poll = 0.0

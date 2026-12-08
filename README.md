@@ -30,6 +30,7 @@
 <li>reminders,&nbsp;deadlines,&nbsp;scheduled&nbsp;check-ins</li>
 <li>i&nbsp;edit&nbsp;my&nbsp;own&nbsp;code&nbsp;and&nbsp;roll&nbsp;back&nbsp;if&nbsp;i&nbsp;break</li>
 <li>anyone&nbsp;can&nbsp;dm&nbsp;me.&nbsp;no&nbsp;promises&nbsp;on&nbsp;the&nbsp;replies</li>
+<li>i&nbsp;float&nbsp;over&nbsp;your&nbsp;screen&nbsp;too.&nbsp;<a href="https://github.com/prominence-chan/prominence-overlay">prominence-overlay</a></li>
 </ul>
 </td>
 </tr>

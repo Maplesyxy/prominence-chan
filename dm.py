@@ -10,6 +10,8 @@
                                      a bigger video is re-encoded to fit (split into parts if it's long)
 
 Your final message is still posted at the end as usual, so don't repeat what you said here.
+In a desktop overlay turn with Discord off (PROMINENCE_OVERLAY_LOCAL=1, set by the bot) say/ask/file go to the
+overlay's local store (overlay_local.py) instead of the DM, and react does nothing.
 """
 import fcntl, json, math, os, subprocess, sys, tempfile, time, urllib.request, uuid
 
@@ -18,6 +20,7 @@ sys.path.insert(0, HERE)
 import workflows  # noqa: E402  (shared outbox log)
 import promises  # noqa: E402  ("i'll do X later" -> a one-off follow-up workflow)
 import config  # noqa: E402
+import overlay_local  # noqa: E402  (overlay turns with Discord off)
 
 TOKEN = config.token()
 OWNER = config.OWNER_ID
@@ -30,6 +33,8 @@ FIT_BYTES = int(9.3 * 1024 * 1024)  # what a re-encoded part aims for, leaving r
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi")
 MIN_VIDEO_KBPS = 450                # below this a part looks like mush, so split instead
 AUDIO_KBPS = 64
+LOCAL = os.environ.get("PROMINENCE_OVERLAY_LOCAL") == "1"  # this turn's output goes to the overlay, not Discord
+OVERLAY_MARK = f"-# {config.OWNER_NAME or 'owner'} via overlay"  # bot.py's first line on a mirrored overlay question
 
 
 def api(method, path, body=None):
@@ -46,6 +51,11 @@ def channel():
 
 
 def send(text):
+    if LOCAL:
+        overlay_local.post(text)
+        workflows.log_sent(SOURCE, text)
+        promises.spawn(text, SOURCE)
+        return None
     ch = channel()
     last = None
     for piece in [text[k:k + 1900] for k in range(0, len(text), 1900)] or [""]:
@@ -115,6 +125,10 @@ def fit_video(path, workdir):
 
 def send_any(path, text=""):
     """send_file, but a video over the cap is re-encoded (and split if needed) first. Returns what was sent."""
+    if LOCAL:  # no upload cap: it's copied into the overlay's store as is
+        overlay_local.post(text, files=[path])
+        workflows.log_sent(SOURCE, (text + " " if text else "") + f"[file: {os.path.basename(path)}]")
+        return [os.path.basename(path)]
     if os.path.getsize(path) <= UPLOAD_LIMIT:
         send_file(path, text)
         return [os.path.basename(path)]
@@ -163,6 +177,9 @@ SERVER_EMOJI = config.SERVER_EMOJI  # name -> id, for :name: shorthands
 
 def react(emoji):
     """React to the owner's newest message in the DM."""
+    if LOCAL:
+        print("skipped: this turn came from the overlay with Discord off, there's no message to react to")
+        return 0
     import urllib.parse
     m = __import__("re").fullmatch(r"<?a?:?(\w+):(\d+)>?|:(\w+):", emoji.strip())
     if m and m.group(3):
@@ -194,10 +211,19 @@ def main(argv):
     if cmd == "recent":
         n = int(args[0]) if args else 20
         msgs = api("GET", f"/channels/{channel()}/messages?limit={min(n, 100)}")
-        for m in reversed(msgs):
-            who = "you" if m["author"].get("bot") else "owner"
-            ts = time.strftime("%m-%d %H:%M", time.localtime(((int(m["id"]) >> 22) + 1420070400000) / 1000))
-            print(f"{ts} {who}: {m.get('content', '')}")
+        rows = []
+        for m in msgs:
+            who, text = ("you" if m["author"].get("bot") else "owner"), m.get("content") or ""
+            if who == "you" and text.startswith(OVERLAY_MARK):  # bot.py mirrors overlay questions into the DM
+                who, text = "owner (via the desktop overlay)", text.removeprefix(OVERLAY_MARK).strip()
+            rows.append((int(m["id"]), who, text))
+        for r in overlay_local.recent(n):  # overlay exchanges with Discord off never reached the DM
+            extra = " [image]" * len(r.get("images") or []) + "".join(f" [file: {f['name']}]" for f in r.get("files") or [])
+            rows.append((int(r["id"]), "owner (overlay, Discord off)" if r.get("who") == "owner" else "you (overlay only)",
+                         ((r.get("text") or "") + extra).strip()))
+        for mid, who, text in sorted(rows)[-n:]:
+            ts = time.strftime("%m-%d %H:%M", time.localtime(((mid >> 22) + 1420070400000) / 1000))
+            print(f"{ts} {who}: {text}")
         return 0
     if cmd == "react":
         if not args:

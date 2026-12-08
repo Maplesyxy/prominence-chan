@@ -92,6 +92,8 @@ Run it as a service (launchd / systemd templates in `deploy/`): see [SETUP.md](.
 | `contrib_review` | `true`: commit the batch and DM the owner, push only after `contribute.py send` |
 | `gh_config_dir` | which `gh` login `contribute.py` uses |
 | `leak_patterns_file` | regexes that must never be published (default `leak_patterns.txt` in the data dir) |
+| `overlay` | the localhost endpoint for the desktop overlay ([prominence-overlay](https://github.com/prominence-chan/prominence-overlay); default `true`) |
+| `overlay_remote` | also accept paired overlays on other machines over Tailscale (default `false`) |
 
 Every key can also be set as `PROMINENCE_<KEY>` (lists comma-separated); `PROMINENCE_CONFIG` points to another
 config file. Turn on Discord's developer mode to copy ids with right click > Copy ID.
@@ -149,6 +151,7 @@ State lives in `runs/pulse/` in the data dir.
 | `selfupdate.py` | safe self-editing |
 | `upstream.py` | updates from upstream: proposals, auto-apply after a timeout, rollback ([OVERLAY.md](OVERLAY.md)) |
 | `contribute.py`, `leakcheck.py` | batched pull requests of the bot's own improvements, and the leak check guarding them |
+| `overlay_bridge.py`, `overlay_local.py`, `overlay_remote.py`, `overlay_pair.py` | the desktop overlay's endpoint (and its stand-in, `overlay_bridge.py mock`), its store for chats with the app's Discord switch off, optional remote mode and pairing |
 | `deploy/` | launchd and systemd templates |
 | `tools/` | extras |
 | `tests/` | unit tests (`python3 -m unittest discover -s tests`) |

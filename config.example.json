@@ -64,5 +64,7 @@
   "contrib_coauthors": [],
   "contrib_review": false,
   "gh_config_dir": "",
-  "leak_patterns_file": ""
+  "leak_patterns_file": "",
+  "overlay": true,
+  "overlay_remote": false
 }

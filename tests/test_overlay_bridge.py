@@ -144,6 +144,27 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(e.exception.code, 400)
         self.assertTrue(self.req("/status?id=nope&after=1")["unknown"])
 
+    def test_cancel(self):
+        keep = self.req("/send", {"text": "keep me"})
+        drop = self.req("/send", {"text": "drop me"})
+        self.assertEqual(self.req("/cancel", {"id": drop["id"]})["result"], "stopped")
+        st = self.req(f"/status?id={drop['id']}&after={drop['after']}")
+        self.assertTrue(st["done"])
+        self.assertEqual(st["messages"], [])
+        # the other question is untouched and still gets its answer
+        self.assertIn("keep me", self.wait_done(keep)["messages"][0]["text"])
+        time.sleep(0.4)  # past the mock's delay: the cancelled one still never answers
+        self.assertEqual(self.req(f"/status?id={drop['id']}&after={drop['after']}")["messages"], [])
+        rows = [json.loads(line) for line in open(self.backend.log)]
+        self.assertTrue(any(r.get("cancelled") and r["id"] == drop["id"] for r in rows))
+        self.assertFalse(any(r.get("delivered") and r["id"] == drop["id"] for r in rows))
+        # nothing left to cancel: already cancelled, already answered, unknown, no id
+        for rid in (drop["id"], keep["id"], "nope", ""):
+            self.assertEqual(self.req("/cancel", {"id": rid})["result"], "nothing running")
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.req("/cancel", {"id": drop["id"]}, headers={"Authorization": "Bearer nope"})
+        self.assertEqual(e.exception.code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

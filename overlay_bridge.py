@@ -23,6 +23,8 @@ refused, so web pages can't reach it:
                                     files: [{name, url}]}]}
   GET  /media?k=<key>               a file a reply links to as /media?k=... (relative to this endpoint, same
                                     token), with its content type
+  POST /cancel {id}                 {"result": text}: stop one question (the id /send returned) and leave the
+                                    others alone: dropped if it's still waiting, its turn stopped if it's running
 
 "discord" is the app's Discord switch (missing = false). On, the question is mirrored into the owner's DM and the
 replies are the bot's DM messages after it. Off, nothing is posted to Discord: the question and the turn's replies
@@ -36,7 +38,7 @@ Try an overlay without Discord or a bot (also what CI uses):
 serves the same endpoint (same code) with a stand-in backend: every /send is logged as a JSON line (text, image
 sizes, and the color of each quarter of each image), and answered after a moment of "working" with a reply that
 says what arrived (and whether the Discord switch was on). A question containing "/mockimage" also gets an image
-back through /media. Ctrl+C stops it.
+back through /media; one cancelled while it's "working" is never answered. Ctrl+C stops it.
 """
 import base64, hmac, http.server, json, os, secrets, struct, subprocess, sys, threading, time, urllib.parse, uuid
 import zlib
@@ -245,6 +247,11 @@ class Backend:
         """/stop typed in the overlay: stop whatever is running; returns what to show."""
         return "nothing running"
 
+    def cancel(self, rid):
+        """The stop button on one question (the id send() returned): drop it if it's still waiting, stop its turn if
+        it's running, and leave every other task alone; returns what to show."""
+        return "nothing running"
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     backend = None  # set on the subclass serve() makes
@@ -310,7 +317,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._authed():
             return self._refuse()
-        if self.path not in ("/send", "/pair") or (self.path == "/pair" and not self.remote):
+        if self.path not in ("/send", "/pair", "/cancel") or (self.path == "/pair" and not self.remote):
             return self._reply(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 < n <= (4096 if self.path == "/pair" else MAX_BODY):
@@ -326,6 +333,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print(f"overlay remote: paired {got[0]} ({body.get('name')}, {body.get('os')}) "
                       f"from {self.client_address[0]}", flush=True)
                 return self._reply(200, {"device": got[0], "token": got[1]})
+            if self.path == "/cancel":
+                return self._reply(200, {"result": self.backend.cancel(str(body.get("id") or ""))})
             text = str(body.get("text") or "").strip()
             images = [base64.b64decode(str(b)) for b in (body.get("images") or []) if b][:MAX_IMAGES]
             if not text and not images:
@@ -459,6 +468,8 @@ class MockBackend(Backend):
             r = self.reqs.get(rid)
             if not r:
                 return {"done": True, "unknown": True, "messages": [], "working": None}
+            if r.get("cancelled"):
+                return {"done": True, "working": None, "route": "queue", "messages": []}
             age = time.time() - r["at"]
             msgs = []
             if age > self.delay:
@@ -471,6 +482,16 @@ class MockBackend(Backend):
 
     def stop(self):
         return "nothing running"
+
+    def cancel(self, rid):
+        with self.lock:
+            r = self.reqs.get(rid)
+            if not r or r["delivered"] or r.get("cancelled") or time.time() - r["at"] > self.delay:
+                return "nothing running"
+            r["cancelled"] = True
+            r["at"] = 0  # no longer busy
+        self._log({"id": rid, "cancelled": True, "at": time.time()})
+        return "stopped"
 
     def media(self, key):
         with self.lock:

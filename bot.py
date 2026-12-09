@@ -2627,7 +2627,8 @@ OVERLAY_NOTE_LOCAL = ("(sent from the desktop overlay with Discord off, not type
                       "the overlay. Your reply and anything you send with dm.py say/ask/file go only to the overlay; "
                       "nothing is posted in the DM, and dm.py react does nothing)\n")
 overlay_lock = threading.Lock()
-overlay_reqs = {}   # request id -> {"msg_id", "route", "done", "at", "local"}
+overlay_reqs = {}   # request id -> {"msg_id", "route", "done", "at", "local"}, + "proc" once its turn runs,
+#                     "cancelled" after the overlay's stop button on that one question (BotOverlay.cancel)
 overlay_cache = {}  # after id -> (monotonic time, messages)
 overlay_label = None  # what an overlay-only main turn is doing (it leaves the Discord activity alone)
 
@@ -2641,6 +2642,33 @@ def overlay_finished(batch, main=False):
         for r in overlay_reqs.values():
             if r["msg_id"] in ids or (main and r["route"] == "steer" and r["msg_id"] not in pending):
                 r["done"] = True
+
+
+def overlay_live(batch, locked=False):
+    """`batch` without the overlay questions whose stop button was pressed (BotOverlay.cancel) after they were taken
+    off the queue. locked=True: the caller holds overlay_lock."""
+    if not locked:
+        with overlay_lock:
+            return overlay_live(batch, locked=True)
+    gone = {r["msg_id"] for r in overlay_reqs.values() if r.get("cancelled")}
+    return [m for m in batch if not (m.get("overlay") and m.get("id") in gone)]
+
+
+def overlay_start(batch, spawn):
+    """Start the agent for a turn (`spawn()` returns its process) and note it on the overlay questions in `batch`,
+    so the stop button on one of them stops this turn and no other. Returns (process, the batch it answers);
+    (None, []) if every question in it was stopped first. Under overlay_lock, so a stop sees either no turn yet (and
+    this leaves the question out) or the process."""
+    with overlay_lock:
+        batch = overlay_live(batch, locked=True)
+        if not batch:
+            return None, []
+        proc = spawn()
+        ids = {m.get("id") for m in batch}
+        for r in overlay_reqs.values():
+            if r["msg_id"] in ids:
+                r["proc"] = proc
+    return proc, batch
 
 
 def is_local(batch):
@@ -2855,6 +2883,9 @@ def owner_turn(channel, batch, retried=False, side=False):
     parallel agent for an unrelated message while the main one is busy (a fork of the same session, so it
     knows the conversation; its exchange is passed to the main session afterwards)."""
     global owner_proc
+    batch = overlay_live(batch)
+    if not batch:
+        return ""  # every question in it was stopped from the overlay before the turn began
     try:
         sid = open(OWNER_SESSION_FILE).read().strip()
     except OSError:
@@ -2914,8 +2945,11 @@ def owner_turn(channel, batch, retried=False, side=False):
     env.pop("PROMINENCE_OVERLAY_LOCAL", None)
     if local:  # dm.py say/ask/file write to the overlay's store instead of the DM
         env["PROMINENCE_OVERLAY_LOCAL"] = "1"
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd=os.path.expanduser("~"), start_new_session=True, env=env)
+    proc, batch = overlay_start(batch, lambda: subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=os.path.expanduser("~"), start_new_session=True, env=env))
+    if not proc:
+        return ""  # stopped in the moment since the check above
     if side:
         side_procs.add(proc)
     else:
@@ -6408,6 +6442,59 @@ class BotOverlay(overlay_bridge.Backend):
     def stop(self):
         return "stopped" if kill_owner() else "nothing running"
 
+    def cancel(self, rid):
+        """The stop button on one overlay question. Still waiting (queued, being routed, or a steer the running
+        agent hasn't picked up): dropped. Its turn is running: that turn is stopped, with whatever else was batched
+        into it, like /stop but for this one agent. A steer the running agent already took is part of that task
+        now, and an answer to a dm.py ask was already handed over: both are left alone."""
+        with overlay_lock:
+            r = overlay_reqs.get(rid)
+            if not r or r["done"] or r["route"] == "answer":
+                return "nothing running"
+            r["cancelled"] = True  # from here a turn that hasn't started won't start for it (overlay_start, _route)
+            msg_id, proc = r["msg_id"], r.get("proc")
+        if proc:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, 15)  # just this turn
+                except OSError:
+                    pass
+            return "stopped"
+        ch, took = owner_dm_channel, False
+        with dm_lock:
+            q = dm_pending.get(ch) or []
+            rest = [m for m in q if m.get("id") != msg_id]
+            if len(rest) != len(q):
+                if rest:
+                    dm_pending[ch] = rest
+                else:
+                    dm_pending.pop(ch, None)
+            elif msg_id in steer_items:
+                path = config.data(f"steer_{owner_job.get('sid')}.json")
+                try:
+                    items = json.load(open(path))
+                except (OSError, ValueError):
+                    items = []
+                if any(it.get("id") == msg_id for it in items):
+                    del steer_items[msg_id]
+                    items = [it for it in items if it.get("id") != msg_id]
+                    if items:
+                        save_json(path, items)
+                    else:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                else:  # the hook already handed it to the agent
+                    took = True
+        with overlay_lock:
+            if took:
+                r.pop("cancelled", None)
+            else:
+                r["done"] = True
+        print(f"overlay: stop {rid} -> {'already part of the running task' if took else 'dropped'}", flush=True)
+        return "that one's already part of the running task, /stop stops it" if took else "stopped"
+
     def avatar(self, path=config.data("overlay_avatar.png")):
         """The bot's Discord avatar, cached for a week."""
         try:
@@ -6501,6 +6588,8 @@ class BotOverlay(overlay_bridge.Backend):
             how = "new"
         with overlay_lock:
             overlay_reqs[rid]["route"] = how
+            if overlay_reqs[rid].get("cancelled"):  # stopped while the router was still deciding
+                return
         steer_or_fork(ch, [m], how)
 
     def messages(self, after, fresh=False):
